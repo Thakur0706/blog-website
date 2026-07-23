@@ -123,6 +123,7 @@ const getMessages = async (req, res, next) => {
 };
 
 // Search users by username
+// Falls back to Clerk API so ALL users are searchable even if webhook sync failed
 const searchUsers = async (req, res, next) => {
   try {
     const { userId } = req.auth();
@@ -131,7 +132,8 @@ const searchUsers = async (req, res, next) => {
     const { query } = req.query;
     if (!query) return res.status(200).json([]);
 
-    const users = await userModel
+    // 1. Search our MongoDB first
+    const dbUsers = await userModel
       .find({
         username: { $regex: query, $options: "i" },
         clerkId: { $ne: userId },
@@ -139,7 +141,74 @@ const searchUsers = async (req, res, next) => {
       .limit(10)
       .select("clerkId username img");
 
-    res.status(200).json(users);
+    // 2. Also search Clerk directly so users who missed the webhook are found
+    let clerkResults = [];
+    try {
+      const clerkResponse = await clerkClient.users.getUserList({
+        query,
+        limit: 20,
+      });
+
+      // Filter out the current user and users already found in DB
+      const dbClerkIds = new Set(dbUsers.map((u) => u.clerkId));
+      const clerkFiltered = (clerkResponse.data || []).filter(
+        (cu) => cu.id !== userId && !dbClerkIds.has(cu.id)
+      );
+
+      // Auto-sync any Clerk users that are missing from MongoDB
+      for (const cu of clerkFiltered) {
+        const username =
+          cu.username ||
+          (cu.firstName
+            ? `${cu.firstName} ${cu.lastName || ""}`.trim()
+            : null) ||
+          (cu.emailAddresses && cu.emailAddresses[0]?.emailAddress) ||
+          "user_" + cu.id.slice(-6);
+
+        try {
+          // Upsert — insert if missing, skip if exists
+          const synced = await userModel.findOneAndUpdate(
+            { clerkId: cu.id },
+            {
+              $setOnInsert: {
+                clerkId: cu.id,
+                username,
+                email:
+                  cu.emailAddresses?.[0]?.emailAddress || "",
+                img: cu.imageUrl || null,
+              },
+            },
+            { upsert: true, new: true, setDefaultsOnInsert: true }
+          );
+          clerkResults.push({
+            clerkId: synced.clerkId,
+            username: synced.username,
+            img: synced.img,
+          });
+        } catch (syncErr) {
+          // Duplicate key race — user was just inserted by another request; fetch it
+          const existing = await userModel
+            .findOne({ clerkId: cu.id })
+            .select("clerkId username img");
+          if (existing) clerkResults.push(existing);
+        }
+      }
+    } catch (clerkErr) {
+      // Clerk API unavailable — fall back to DB results only
+      console.error("Clerk user search fallback error:", clerkErr.message);
+    }
+
+    // 3. Merge & deduplicate results
+    const merged = [
+      ...dbUsers.map((u) => ({
+        clerkId: u.clerkId,
+        username: u.username,
+        img: u.img,
+      })),
+      ...clerkResults,
+    ].slice(0, 10);
+
+    res.status(200).json(merged);
   } catch (error) {
     next(error);
   }
