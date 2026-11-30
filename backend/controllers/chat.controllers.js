@@ -31,10 +31,10 @@ const getChats = async (req, res, next) => {
             // Fallback: If user is not in our DB (e.g. webhook issue/delay), fetch from Clerk
             const clerkUser = await clerkClient.users.getUser(otherParticipantId);
             if (clerkUser) {
-              const username = clerkUser.username || 
-                               (clerkUser.firstName ? `${clerkUser.firstName} ${clerkUser.lastName || ''}`.trim() : null) || 
-                               (clerkUser.emailAddresses && clerkUser.emailAddresses[0]?.emailAddress) ||
-                               "Unknown";
+              const username = clerkUser.username ||
+                (clerkUser.firstName ? `${clerkUser.firstName} ${clerkUser.lastName || ''}`.trim() : null) ||
+                (clerkUser.emailAddresses && clerkUser.emailAddresses[0]?.emailAddress) ||
+                "Unknown";
               otherUser = {
                 clerkId: clerkUser.id,
                 username: username,
@@ -72,51 +72,92 @@ const getOrCreateChat = async (req, res, next) => {
     const { targetUserId } = req.body;
     if (!targetUserId) return res.status(400).json({ message: "targetUserId required" });
 
-    // Check if chat already exists between these two
+    // Prevent chatting with yourself
+    if (userId === targetUserId) {
+      return res.status(400).json({ message: "Cannot create chat with yourself" });
+    }
+
+    // Sort participants to ensure consistent ordering
+    const sortedParticipants = [userId, targetUserId].sort();
+
+    // Check if chat already exists with sorted participants
     let chat = await chatModel.findOne({
-      participants: { $all: [userId, targetUserId] },
+      participants: { $all: sortedParticipants, $size: 2 },
     });
 
     if (!chat) {
+      // Create new chat with sorted participants
       chat = new chatModel({
-        participants: [userId, targetUserId],
+        participants: sortedParticipants,
         unreadCount: { [userId]: 0, [targetUserId]: 0 },
       });
       await chat.save();
+      console.log(`✓ Created new chat between ${userId} and ${targetUserId}`);
+    } else {
+      console.log(`✓ Found existing chat: ${chat._id}`);
     }
 
     res.status(200).json(chat);
   } catch (error) {
+    // Handle duplicate key error
+    if (error.code === 11000) {
+      // Duplicate chat - fetch and return existing
+      const sortedParticipants = [req.auth().userId, req.body.targetUserId].sort();
+      const existingChat = await chatModel.findOne({
+        participants: { $all: sortedParticipants, $size: 2 },
+      });
+      if (existingChat) {
+        return res.status(200).json(existingChat);
+      }
+    }
     next(error);
   }
 };
 
-// Get messages for a chat
+// Get messages for a chat (with pagination)
 const getMessages = async (req, res, next) => {
   try {
     const { userId } = req.auth();
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
     const { chatId } = req.params;
+    const { limit = 100, before } = req.query; // before = timestamp for pagination
+
     const chat = await chatModel.findById(chatId);
     if (!chat) return res.status(404).json({ message: "Chat not found" });
     if (!chat.participants.includes(userId))
       return res.status(403).json({ message: "Forbidden" });
 
-    const messages = await messageModel.find({ chatId }).sort({ createdAt: 1 });
+    // Build query
+    const query = { chatId };
+    if (before) {
+      query.createdAt = { $lt: new Date(before) };
+    }
 
-    // Mark all messages as read by this user
-    await messageModel.updateMany(
+    const messages = await messageModel
+      .find(query)
+      .sort({ createdAt: -1 }) // Newest first for pagination
+      .limit(parseInt(limit))
+      .lean();
+
+    // Reverse to get chronological order
+    messages.reverse();
+
+    // Mark all messages as read by this user (async, don't await)
+    messageModel.updateMany(
       { chatId, readBy: { $ne: userId } },
       { $addToSet: { readBy: userId } }
-    );
+    ).exec();
 
-    // Reset unread count for this user
-    await chatModel.findByIdAndUpdate(chatId, {
+    // Reset unread count for this user (async, don't await)
+    chatModel.findByIdAndUpdate(chatId, {
       $set: { [`unreadCount.${userId}`]: 0 },
-    });
+    }).exec();
 
-    res.status(200).json(messages);
+    res.status(200).json({
+      messages,
+      hasMore: messages.length === parseInt(limit),
+    });
   } catch (error) {
     next(error);
   }
@@ -232,10 +273,48 @@ const getUnreadCount = async (req, res, next) => {
   }
 };
 
+// Get duplicate chat statistics (admin endpoint)
+const getDuplicateStats = async (req, res, next) => {
+  try {
+    const allChats = await chatModel.find({}).lean();
+
+    const chatGroups = new Map();
+    for (const chat of allChats) {
+      if (chat.participants.length !== 2) continue;
+      const sortedKey = [...chat.participants].sort().join("_");
+      if (!chatGroups.has(sortedKey)) {
+        chatGroups.set(sortedKey, []);
+      }
+      chatGroups.get(sortedKey).push(chat);
+    }
+
+    const duplicates = [];
+    for (const [key, chats] of chatGroups.entries()) {
+      if (chats.length > 1) {
+        duplicates.push({
+          participants: key.split("_"),
+          count: chats.length,
+          chatIds: chats.map(c => c._id)
+        });
+      }
+    }
+
+    res.status(200).json({
+      totalChats: allChats.length,
+      uniquePairs: chatGroups.size,
+      duplicateGroups: duplicates.length,
+      duplicates: duplicates,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getChats,
   getOrCreateChat,
   getMessages,
   searchUsers,
   getUnreadCount,
+  getDuplicateStats,
 };

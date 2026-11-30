@@ -77,11 +77,30 @@ const ChatPage = () => {
       const res = await axios.get(`${API}/chats`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      setChats(res.data);
+      
+      // Deduplicate chats on frontend (in case backend has duplicates during migration)
+      const uniqueChats = [];
+      const seenPairs = new Set();
+      
+      for (const chat of res.data) {
+        if (!chat.otherUser?.clerkId) continue;
+        
+        // Create a consistent key for this chat pair
+        const pairKey = [userId, chat.otherUser.clerkId].sort().join("_");
+        
+        if (!seenPairs.has(pairKey)) {
+          seenPairs.add(pairKey);
+          uniqueChats.push(chat);
+        } else {
+          console.warn("Duplicate chat detected and filtered:", chat._id);
+        }
+      }
+      
+      setChats(uniqueChats);
     } catch (e) {
-      console.error(e);
+      console.error("Error loading chats:", e);
     }
-  }, [getToken]);
+  }, [getToken, userId]);
 
   useEffect(() => {
     loadChats();
@@ -91,11 +110,17 @@ const ChatPage = () => {
   useEffect(() => {
     if (!socket) return;
 
-    socket.on("newMessage", (msg) => {
+    const handleNewMessage = (msg) => {
       if (activeChat && msg.chatId === activeChat._id) {
-        setMessages((prev) => [...prev, msg]);
+        // Prevent duplicate messages
+        setMessages((prev) => {
+          const exists = prev.some(m => m._id === msg._id);
+          if (exists) return prev;
+          return [...prev, msg];
+        });
         socket.emit("markRead", { chatId: activeChat._id, userId });
       }
+      
       // Update last message in sidebar
       setChats((prev) =>
         prev
@@ -106,14 +131,14 @@ const ChatPage = () => {
           )
           .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))
       );
-    });
+    };
 
-    socket.on("typing", ({ userId: typerId, isTyping: t }) => {
+    const handleTyping = ({ userId: typerId, isTyping: t }) => {
       if (t) setTypingUser(typerId);
       else setTypingUser(null);
-    });
+    };
 
-    socket.on("unreadUpdate", ({ chatId }) => {
+    const handleUnreadUpdate = ({ chatId }) => {
       if (!activeChat || activeChat._id !== chatId) {
         setChats((prev) =>
           prev.map((c) =>
@@ -121,12 +146,23 @@ const ChatPage = () => {
           )
         );
       }
-    });
+    };
+
+    const handleMessageError = ({ error }) => {
+      console.error("Message error:", error);
+      alert(`Failed to send message: ${error}`);
+    };
+
+    socket.on("newMessage", handleNewMessage);
+    socket.on("typing", handleTyping);
+    socket.on("unreadUpdate", handleUnreadUpdate);
+    socket.on("messageError", handleMessageError);
 
     return () => {
-      socket.off("newMessage");
-      socket.off("typing");
-      socket.off("unreadUpdate");
+      socket.off("newMessage", handleNewMessage);
+      socket.off("typing", handleTyping);
+      socket.off("unreadUpdate", handleUnreadUpdate);
+      socket.off("messageError", handleMessageError);
     };
   }, [socket, activeChat, userId]);
 
@@ -557,10 +593,15 @@ const ChatPage = () => {
       const token = await getToken();
       const res = await axios.get(`${API}/chats/${chat._id}/messages`, {
         headers: { Authorization: `Bearer ${token}` },
+        params: { limit: 100 }, // Load last 100 messages
       });
-      setMessages(res.data);
+      
+      // Handle both old and new response format
+      const messageData = res.data.messages || res.data;
+      setMessages(Array.isArray(messageData) ? messageData : []);
     } catch (e) {
-      console.error(e);
+      console.error("Error loading messages:", e);
+      setMessages([]);
     } finally {
       setLoading(false);
     }
@@ -593,28 +634,51 @@ const ChatPage = () => {
   // ──── Start new chat ────
   const startNewChat = async (targetUser) => {
     try {
+      // Check if chat already exists in local state
+      const existingChat = chats.find(c => 
+        c.otherUser?.clerkId === targetUser.clerkId
+      );
+
+      if (existingChat) {
+        console.log("✓ Chat already exists, selecting it");
+        setSearchQuery("");
+        setSearchResults([]);
+        selectChat(existingChat);
+        return;
+      }
+
       const token = await getToken();
       const res = await axios.post(
         `${API}/chats`,
         { targetUserId: targetUser.clerkId },
         { headers: { Authorization: `Bearer ${token}` } }
       );
+      
       const newChat = {
         ...res.data,
         otherUser: targetUser,
         unreadCount: 0,
       };
+      
       setSearchQuery("");
       setSearchResults([]);
-      // Add to chats if not already there
+      
+      // Check again if chat was added while request was in flight
       setChats((prev) => {
-        const exists = prev.find((c) => c._id === newChat._id);
-        if (exists) { selectChat(exists); return prev; }
-        return [newChat, ...prev];
+        const stillExists = prev.find((c) => c._id === newChat._id);
+        if (stillExists) {
+          selectChat(stillExists);
+          return prev;
+        }
+        const updated = [newChat, ...prev];
+        selectChat(newChat);
+        return updated;
       });
-      selectChat(newChat);
     } catch (e) {
-      console.error(e);
+      console.error("Error starting new chat:", e);
+      if (e.response?.status === 400 && e.response?.data?.message) {
+        alert(e.response.data.message);
+      }
     }
   };
 

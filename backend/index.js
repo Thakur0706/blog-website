@@ -59,9 +59,25 @@ io.on("connection", (socket) => {
     try {
       const { chatId, sender, content, sharedPost } = data;
 
+      // Validate inputs
+      if (!chatId || !sender) {
+        console.error("❌ Invalid message data:", data);
+        return;
+      }
+
       // Validate chat exists and sender is participant
       const chat = await chatModel.findById(chatId);
-      if (!chat || !chat.participants.includes(sender)) return;
+      if (!chat) {
+        console.error("❌ Chat not found:", chatId);
+        socket.emit("messageError", { error: "Chat not found" });
+        return;
+      }
+
+      if (!chat.participants.includes(sender)) {
+        console.error("❌ Sender not in chat participants:", sender, chatId);
+        socket.emit("messageError", { error: "Unauthorized" });
+        return;
+      }
 
       // Create message in DB
       const message = new messageModel({
@@ -94,8 +110,11 @@ io.on("connection", (socket) => {
       otherParticipants.forEach((p) => {
         io.to(p).emit("unreadUpdate", { chatId, senderId: sender });
       });
+
+      console.log(`✓ Message sent in chat ${chatId} by ${sender}`);
     } catch (error) {
-      console.error("sendMessage error:", error);
+      console.error("❌ sendMessage error:", error);
+      socket.emit("messageError", { error: "Failed to send message" });
     }
   });
 
@@ -122,12 +141,12 @@ io.on("connection", (socket) => {
   });
 
   // ──── Video Call Signaling (Optimized) ────
-  
+
   // Initiate a call
   socket.on("callUser", ({ userToCall, signalData, from, callerName, callerImg }) => {
     console.log(`📞 Call from ${from} to ${userToCall}`);
     const targetSocketId = onlineUsers.get(userToCall);
-    
+
     if (targetSocketId) {
       // Send to specific socket instead of room for immediate delivery
       io.to(targetSocketId).emit("callUser", {
@@ -148,7 +167,7 @@ io.on("connection", (socket) => {
   socket.on("answerCall", ({ to, signal }) => {
     console.log(`✓ Call answered, sending answer to ${to}`);
     const targetSocketId = onlineUsers.get(to);
-    
+
     if (targetSocketId) {
       io.to(targetSocketId).emit("callAccepted", { signal });
     }
@@ -157,7 +176,7 @@ io.on("connection", (socket) => {
   // Exchange ICE candidates
   socket.on("iceCandidate", ({ to, candidate }) => {
     const targetSocketId = onlineUsers.get(to);
-    
+
     if (targetSocketId) {
       io.to(targetSocketId).emit("iceCandidate", { candidate });
     }
@@ -167,7 +186,7 @@ io.on("connection", (socket) => {
   socket.on("endCall", ({ to }) => {
     console.log(`📴 Call ended, notifying ${to}`);
     const targetSocketId = onlineUsers.get(to);
-    
+
     if (targetSocketId) {
       io.to(targetSocketId).emit("callEnded");
     }
