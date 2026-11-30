@@ -52,8 +52,8 @@ const generateAgoraToken = async (req, res, next) => {
       });
     }
 
-    const appId = process.env.AGORA_APP_ID;
-    const appCertificate = process.env.AGORA_APP_CERTIFICATE;
+    const appId = process.env.AGORA_APP_ID?.trim();
+    const appCertificate = process.env.AGORA_APP_CERTIFICATE?.trim();
 
     if (!appId || !appCertificate) {
       return res.status(500).json({

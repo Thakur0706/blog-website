@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import AgoraRTC from "agora-rtc-sdk-ng";
 
-// Keep logs minimal in production while surfacing warnings/errors
-AgoraRTC.setLogLevel(2);
+// Enable DEBUG logs in development, warnings/errors in production
+AgoraRTC.setLogLevel(import.meta.env.DEV ? 0 : 2);
 
 /**
  * Maps browser/Agora media errors into clear, actionable messages for users.
@@ -95,8 +95,14 @@ export const useAgora = () => {
 
   // Initialize Agora client early when the hook mounts
   useEffect(() => {
-    const client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
+    const client = AgoraRTC.createClient({ mode: "rtc", codec: "h264" });
     clientRef.current = client;
+
+    const handleConnectionStateChange = (curState, revState, reason) => {
+      console.log(
+        `[Agora] Connection state changed: ${revState} -> ${curState}${reason ? ` (${reason})` : ""}`
+      );
+    };
 
     const handleUserPublished = async (user, mediaType) => {
       try {
@@ -173,12 +179,14 @@ export const useAgora = () => {
       });
     };
 
+    client.on("connection-state-change", handleConnectionStateChange);
     client.on("user-published", handleUserPublished);
     client.on("user-unpublished", handleUserUnpublished);
     client.on("user-left", handleUserLeft);
     client.on("network-quality", handleNetworkQuality);
 
     return () => {
+      client.off("connection-state-change", handleConnectionStateChange);
       client.off("user-published", handleUserPublished);
       client.off("user-unpublished", handleUserUnpublished);
       client.off("user-left", handleUserLeft);
