@@ -27,7 +27,11 @@ const ICE_SERVERS = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun3.l.google.com:19302" },
+    { urls: "stun:stun4.l.google.com:19302" },
   ],
+  iceCandidatePoolSize: 10,
 };
 
 // ────────────────────────────────────────────────
@@ -131,65 +135,92 @@ const ChatPage = () => {
     if (!socket) return;
 
     // Someone is calling us
-    socket.on("callUser", ({ signal, from, callerName, callerImg }) => {
+    const handleIncomingCall = ({ signal, from, callerName, callerImg }) => {
+      console.log("📞 Incoming call from:", from);
       // Only show if we're not already in a call
       if (callStatus === "idle") {
         setIncomingCall({ signal, from, callerName, callerImg });
         setCallStatus("receiving");
+      } else {
+        console.log("⚠️ Already in a call, rejecting new call");
+        socket.emit("endCall", { to: from });
       }
-    });
+    };
 
     // Our call was accepted
-    socket.on("callAccepted", async ({ signal }) => {
+    const handleCallAccepted = async ({ signal }) => {
+      console.log("✅ Call accepted, setting remote description");
       try {
         const pc = peerConnectionRef.current;
-        if (pc && signal) {
+        if (pc && signal && pc.signalingState !== "stable") {
           await pc.setRemoteDescription(new RTCSessionDescription(signal));
           setCallStatus("active");
           startCallTimer();
+          console.log("✓ Remote description set successfully");
         }
       } catch (err) {
-        console.error("Error setting remote description:", err);
+        console.error("❌ Error setting remote description:", err);
+        cleanupCall();
       }
-    });
+    };
 
     // ICE candidate from the other peer
-    socket.on("iceCandidate", async ({ candidate }) => {
+    const handleIceCandidate = async ({ candidate }) => {
       try {
         const pc = peerConnectionRef.current;
-        if (pc && candidate) {
+        if (pc && candidate && pc.remoteDescription) {
           await pc.addIceCandidate(new RTCIceCandidate(candidate));
+          console.log("✓ ICE candidate added");
         }
       } catch (err) {
-        console.error("Error adding ICE candidate:", err);
+        console.error("❌ Error adding ICE candidate:", err);
       }
-    });
+    };
 
     // Other user ended the call
-    socket.on("callEnded", () => {
+    const handleCallEnded = () => {
+      console.log("📴 Call ended by remote peer");
       cleanupCall();
-    });
+    };
+
+    // Call failed (user offline, etc.)
+    const handleCallFailed = ({ reason }) => {
+      console.log("❌ Call failed:", reason);
+      alert(`Call failed: ${reason}`);
+      cleanupCall();
+    };
+
+    socket.on("callUser", handleIncomingCall);
+    socket.on("callAccepted", handleCallAccepted);
+    socket.on("iceCandidate", handleIceCandidate);
+    socket.on("callEnded", handleCallEnded);
+    socket.on("callFailed", handleCallFailed);
 
     return () => {
-      socket.off("callUser");
-      socket.off("callAccepted");
-      socket.off("iceCandidate");
-      socket.off("callEnded");
+      socket.off("callUser", handleIncomingCall);
+      socket.off("callAccepted", handleCallAccepted);
+      socket.off("iceCandidate", handleIceCandidate);
+      socket.off("callEnded", handleCallEnded);
+      socket.off("callFailed", handleCallFailed);
     };
   }, [socket, callStatus]);
 
   // ──── Sync streams to video elements after render ────
   useEffect(() => {
-    if ((callStatus === "calling" || callStatus === "active") && localVideoRef.current && localStreamRef.current) {
+    if (localStreamRef.current && localVideoRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
+      // Ensure video plays
+      localVideoRef.current.play().catch(err => console.log("Local video play error:", err));
     }
-  }, [callStatus]);
+  }, [callStatus, localStreamRef.current]);
 
   useEffect(() => {
-    if (remoteVideoRef.current && remoteStream) {
+    if (remoteStream && remoteVideoRef.current) {
       remoteVideoRef.current.srcObject = remoteStream;
+      // Ensure video plays
+      remoteVideoRef.current.play().catch(err => console.log("Remote video play error:", err));
     }
-  }, [remoteStream, callStatus]);
+  }, [remoteStream]);
 
   // ──── Call Timer ────
   const startCallTimer = () => {
@@ -207,18 +238,38 @@ const ChatPage = () => {
 
   // ──── Cleanup Call ────
   const cleanupCall = () => {
+    console.log("🧹 Cleaning up call...");
+    
+    // Close peer connection
     if (peerConnectionRef.current) {
       peerConnectionRef.current.close();
       peerConnectionRef.current = null;
     }
+    
+    // Stop all media tracks
     if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((track) => track.stop());
+      localStreamRef.current.getTracks().forEach((track) => {
+        track.stop();
+        console.log(`Stopped ${track.kind} track`);
+      });
       localStreamRef.current = null;
     }
-    if (localVideoRef.current) localVideoRef.current.srcObject = null;
-    if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
-    if (callTimerRef.current) clearInterval(callTimerRef.current);
+    
+    // Clear video elements
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = null;
+    }
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = null;
+    }
+    
+    // Clear timer
+    if (callTimerRef.current) {
+      clearInterval(callTimerRef.current);
+      callTimerRef.current = null;
+    }
 
+    // Reset state
     setCallStatus("idle");
     setIncomingCall(null);
     setIsMuted(false);
@@ -226,30 +277,55 @@ const ChatPage = () => {
     setCallDuration(0);
     setRemoteStream(null);
     callerIdRef.current = null;
+    
+    console.log("✓ Call cleanup complete");
   };
 
   // ──── Create Peer Connection ────
   const createPeerConnection = (remoteUserId) => {
+    console.log("🔗 Creating peer connection for:", remoteUserId);
+    
     const pc = new RTCPeerConnection(ICE_SERVERS);
+
+    // Connection state monitoring
+    pc.onconnectionstatechange = () => {
+      console.log("Connection state:", pc.connectionState);
+      if (pc.connectionState === "connected") {
+        console.log("✅ Peer connection established");
+      } else if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+        console.log("❌ Peer connection failed/disconnected");
+        cleanupCall();
+      }
+    };
+
+    // ICE connection state
+    pc.oniceconnectionstatechange = () => {
+      console.log("ICE connection state:", pc.iceConnectionState);
+      if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected") {
+        console.log("❌ ICE connection failed/disconnected");
+        cleanupCall();
+      }
+    };
 
     // Send ICE candidates to the other peer via socket
     pc.onicecandidate = (event) => {
       if (event.candidate) {
+        console.log("🧊 Sending ICE candidate");
         socket.emit("iceCandidate", {
           to: remoteUserId,
           candidate: event.candidate,
         });
+      } else {
+        console.log("✓ All ICE candidates sent");
       }
     };
 
-    // When we receive the remote stream — store in state, useEffect will assign to ref
+    // When we receive the remote stream
     pc.ontrack = (event) => {
-      setRemoteStream(event.streams[0]);
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed") {
-        cleanupCall();
+      console.log("📹 Received remote track:", event.track.kind);
+      if (event.streams && event.streams[0]) {
+        setRemoteStream(event.streams[0]);
+        console.log("✓ Remote stream set");
       }
     };
 
@@ -258,17 +334,35 @@ const ChatPage = () => {
 
   // ──── Start a Call (Caller) ────
   const startCall = async () => {
-    if (!activeChat?.otherUser?.clerkId || !socket) return;
+    if (!activeChat?.otherUser?.clerkId || !socket) {
+      console.log("❌ Cannot start call: missing chat or socket");
+      return;
+    }
 
     const remoteUserId = activeChat.otherUser.clerkId;
     callerIdRef.current = remoteUserId;
 
+    console.log("📞 Starting call to:", remoteUserId);
+
     try {
-      // Get user media
+      // Set status first to show UI
+      setCallStatus("calling");
+
+      // Get user media with specific constraints
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
-        audio: true,
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          facingMode: "user"
+        },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
       });
+      
+      console.log("✓ Got local media stream");
       localStreamRef.current = stream;
 
       // Create peer connection
@@ -276,69 +370,133 @@ const ChatPage = () => {
       peerConnectionRef.current = pc;
 
       // Add local tracks to the connection
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      stream.getTracks().forEach((track) => {
+        pc.addTrack(track, stream);
+        console.log(`Added ${track.kind} track to peer connection`);
+      });
 
       // Create offer
-      const offer = await pc.createOffer();
+      const offer = await pc.createOffer({
+        offerToReceiveVideo: true,
+        offerToReceiveAudio: true
+      });
       await pc.setLocalDescription(offer);
-
-      // Set status FIRST so the overlay renders, then useEffect assigns stream to the video ref
-      setCallStatus("calling");
+      console.log("✓ Created and set local description (offer)");
 
       // Send the offer to the other user
       socket.emit("callUser", {
         userToCall: remoteUserId,
         signalData: offer,
         from: userId,
-        callerName: "You", // The receiver will see the chat context anyway
+        callerName: "You",
         callerImg: null,
       });
+      console.log("✓ Sent call offer via socket");
+      
     } catch (err) {
-      console.error("Error starting call:", err);
+      console.error("❌ Error starting call:", err);
+      
+      let errorMessage = "Failed to start call. ";
+      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+        errorMessage += "Camera/microphone access was denied. Please allow permissions and try again.";
+      } else if (err.name === "NotFoundError") {
+        errorMessage += "No camera or microphone found. Please check your devices.";
+      } else {
+        errorMessage += err.message || "Unknown error occurred.";
+      }
+      
+      alert(errorMessage);
       cleanupCall();
     }
   };
 
   // ──── Accept Incoming Call ────
   const acceptCall = async () => {
-    if (!incomingCall || !socket) return;
+    if (!incomingCall || !socket) {
+      console.log("❌ Cannot accept call: missing incoming call or socket");
+      return;
+    }
 
     const { signal, from } = incomingCall;
     callerIdRef.current = from;
 
+    console.log("✅ Accepting call from:", from);
+
     try {
+      // Get user media
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
-        audio: true,
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          facingMode: "user"
+        },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
       });
+      
+      console.log("✓ Got local media stream");
       localStreamRef.current = stream;
 
+      // Create peer connection
       const pc = createPeerConnection(from);
       peerConnectionRef.current = pc;
 
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      // Add local tracks
+      stream.getTracks().forEach((track) => {
+        pc.addTrack(track, stream);
+        console.log(`Added ${track.kind} track to peer connection`);
+      });
 
+      // Set remote description from the offer
       await pc.setRemoteDescription(new RTCSessionDescription(signal));
+      console.log("✓ Set remote description (offer)");
 
-      const answer = await pc.createAnswer();
+      // Create answer
+      const answer = await pc.createAnswer({
+        offerToReceiveVideo: true,
+        offerToReceiveAudio: true
+      });
       await pc.setLocalDescription(answer);
+      console.log("✓ Created and set local description (answer)");
 
+      // Send answer back to caller
       socket.emit("answerCall", { to: from, signal: answer });
+      console.log("✓ Sent answer via socket");
 
+      // Update state
       setCallStatus("active");
       setIncomingCall(null);
       startCallTimer();
+      
+      console.log("✅ Call accepted successfully");
+      
     } catch (err) {
-      console.error("Error accepting call:", err);
+      console.error("❌ Error accepting call:", err);
+      
+      let errorMessage = "Failed to accept call. ";
+      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+        errorMessage += "Camera/microphone access was denied. Please allow permissions and try again.";
+      } else if (err.name === "NotFoundError") {
+        errorMessage += "No camera or microphone found. Please check your devices.";
+      } else {
+        errorMessage += err.message || "Unknown error occurred.";
+      }
+      
+      alert(errorMessage);
       cleanupCall();
     }
   };
 
   // ──── Reject / End Call ────
   const endCall = () => {
+    console.log("📴 Ending call...");
     const remoteId = callerIdRef.current || incomingCall?.from;
     if (socket && remoteId) {
       socket.emit("endCall", { to: remoteId });
+      console.log("✓ Sent end call signal to:", remoteId);
     }
     cleanupCall();
   };
@@ -372,6 +530,16 @@ const ChatPage = () => {
   useEffect(() => {
     setUnreadCount(0);
   }, [setUnreadCount]);
+
+  // ──── Cleanup on unmount ────
+  useEffect(() => {
+    return () => {
+      // Clean up call resources on component unmount
+      if (callStatus !== "idle") {
+        cleanupCall();
+      }
+    };
+  }, []);
 
   // ──── Select a chat ────
   const selectChat = async (chat) => {
@@ -543,6 +711,7 @@ const ChatPage = () => {
                 autoPlay
                 playsInline
                 className="w-full h-full object-cover"
+                style={{ transform: 'scaleX(1)' }}
               />
               {callStatus === "calling" && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-white gap-3 bg-gray-900">
@@ -585,6 +754,7 @@ const ChatPage = () => {
                   playsInline
                   muted
                   className="w-full h-full object-cover"
+                  style={{ transform: 'scaleX(-1)' }}
                 />
                 {isVideoOff && (
                   <div className="absolute inset-0 bg-gray-800 flex items-center justify-center">

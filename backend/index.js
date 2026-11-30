@@ -33,7 +33,10 @@ io.on("connection", (socket) => {
   const userId = socket.handshake.auth.userId;
   if (userId) {
     onlineUsers.set(userId, socket.id);
+    // User joins their personal room using clerkId for direct messaging
+    socket.join(userId);
     io.emit("onlineUsers", Array.from(onlineUsers.keys()));
+    console.log(`✓ User ${userId} connected with socket ${socket.id}`);
   }
 
   // User joins their personal room (for receiving messages)
@@ -118,32 +121,63 @@ io.on("connection", (socket) => {
     }
   });
 
-  // ──── Video Call Signaling ────
+  // ──── Video Call Signaling (Optimized) ────
+  
+  // Initiate a call
   socket.on("callUser", ({ userToCall, signalData, from, callerName, callerImg }) => {
-    io.to(userToCall).emit("callUser", {
-      signal: signalData,
-      from,
-      callerName,
-      callerImg,
-    });
+    console.log(`📞 Call from ${from} to ${userToCall}`);
+    const targetSocketId = onlineUsers.get(userToCall);
+    
+    if (targetSocketId) {
+      // Send to specific socket instead of room for immediate delivery
+      io.to(targetSocketId).emit("callUser", {
+        signal: signalData,
+        from,
+        callerName,
+        callerImg,
+      });
+      console.log(`✓ Call signal sent to ${userToCall}`);
+    } else {
+      // User offline, notify caller
+      socket.emit("callFailed", { reason: "User is offline" });
+      console.log(`✗ User ${userToCall} is offline`);
+    }
   });
 
+  // Answer a call
   socket.on("answerCall", ({ to, signal }) => {
-    io.to(to).emit("callAccepted", { signal });
+    console.log(`✓ Call answered, sending answer to ${to}`);
+    const targetSocketId = onlineUsers.get(to);
+    
+    if (targetSocketId) {
+      io.to(targetSocketId).emit("callAccepted", { signal });
+    }
   });
 
+  // Exchange ICE candidates
   socket.on("iceCandidate", ({ to, candidate }) => {
-    io.to(to).emit("iceCandidate", { candidate });
+    const targetSocketId = onlineUsers.get(to);
+    
+    if (targetSocketId) {
+      io.to(targetSocketId).emit("iceCandidate", { candidate });
+    }
   });
 
+  // End call
   socket.on("endCall", ({ to }) => {
-    io.to(to).emit("callEnded");
+    console.log(`📴 Call ended, notifying ${to}`);
+    const targetSocketId = onlineUsers.get(to);
+    
+    if (targetSocketId) {
+      io.to(targetSocketId).emit("callEnded");
+    }
   });
 
   socket.on("disconnect", () => {
     if (userId) {
       onlineUsers.delete(userId);
       io.emit("onlineUsers", Array.from(onlineUsers.keys()));
+      console.log(`✗ User ${userId} disconnected`);
     }
   });
 });
