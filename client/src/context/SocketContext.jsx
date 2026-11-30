@@ -1,57 +1,85 @@
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useState, useCallback } from "react";
 import { io } from "socket.io-client";
 import { useAuth } from "@clerk/clerk-react";
+import axios from "axios";
 
 const SocketContext = createContext(null);
 
 export const useSocket = () => useContext(SocketContext);
 
+const API = import.meta.env.VITE_API_URL;
+
 export const SocketProvider = ({ children }) => {
-  const { userId, isSignedIn } = useAuth();
-  const socketRef = useRef(null);
+  const { userId, isSignedIn, getToken } = useAuth();
+  const [socket, setSocket] = useState(null);
   const [onlineUsers, setOnlineUsers] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
 
-  useEffect(() => {
+  const refreshUnreadCount = useCallback(async () => {
     if (!isSignedIn || !userId) return;
+    try {
+      const token = await getToken();
+      const res = await axios.get(`${API}/chats/unread`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      setUnreadCount(res.data?.unreadCount || 0);
+    } catch {
+      // Ignore transient unread fetch failures
+    }
+  }, [isSignedIn, userId, getToken]);
 
-    const socket = io(import.meta.env.VITE_API_URL, {
+  useEffect(() => {
+    if (!isSignedIn || !userId) {
+      setSocket(null);
+      setOnlineUsers([]);
+      setUnreadCount(0);
+      return;
+    }
+
+    refreshUnreadCount();
+
+    const newSocket = io(API, {
       auth: { userId },
       transports: ["websocket"],
     });
 
-    socketRef.current = socket;
+    setSocket(newSocket);
 
-    socket.on("connect", () => {
-      socket.emit("joinRoom", userId);
+    newSocket.on("connect", () => {
+      newSocket.emit("joinRoom", userId);
     });
 
-    socket.on("onlineUsers", (users) => {
+    newSocket.on("onlineUsers", (users) => {
       setOnlineUsers(users);
     });
 
-    socket.on("unreadUpdate", () => {
+    newSocket.on("unreadUpdate", () => {
       setUnreadCount((prev) => prev + 1);
     });
 
-    return () => {
-      socket.disconnect();
-      socketRef.current = null;
-    };
-  }, [isSignedIn, userId]);
+    newSocket.on("unreadCleared", () => {
+      refreshUnreadCount();
+    });
 
-  const resetUnread = () => setUnreadCount(0);
-  const incrementUnread = (n = 1) => setUnreadCount((prev) => prev + n);
+    return () => {
+      newSocket.disconnect();
+      setSocket(null);
+    };
+  }, [isSignedIn, userId, refreshUnreadCount]);
+
+  const resetUnread = useCallback(() => setUnreadCount(0), []);
+  const incrementUnread = useCallback((n = 1) => setUnreadCount((prev) => prev + n), []);
 
   return (
     <SocketContext.Provider
       value={{
-        socket: socketRef.current,
+        socket,
         onlineUsers,
         unreadCount,
         setUnreadCount,
         resetUnread,
         incrementUnread,
+        refreshUnreadCount,
       }}
     >
       {children}

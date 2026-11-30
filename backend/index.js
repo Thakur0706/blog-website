@@ -55,32 +55,33 @@ io.on("connection", (socket) => {
     socket.leave(`chat:${chatId}`);
   });
 
-  // Send a new message
-  socket.on("sendMessage", async (data) => {
+  // Send a new message (supports optional ack callback for optimistic UI reconciliation)
+  socket.on("sendMessage", async (data, ack) => {
     try {
-      const { chatId, sender, content, sharedPost } = data;
+      const { chatId, sender, content, sharedPost } = data || {};
 
-      // Validate inputs
       if (!chatId || !sender) {
-        console.error("❌ Invalid message data:", data);
+        const errPayload = { error: "Invalid message data" };
+        socket.emit("messageError", errPayload);
+        if (typeof ack === "function") ack({ ok: false, ...errPayload });
         return;
       }
 
-      // Validate chat exists and sender is participant
       const chat = await chatModel.findById(chatId);
       if (!chat) {
-        console.error("❌ Chat not found:", chatId);
-        socket.emit("messageError", { error: "Chat not found" });
+        const errPayload = { error: "Chat not found" };
+        socket.emit("messageError", errPayload);
+        if (typeof ack === "function") ack({ ok: false, ...errPayload });
         return;
       }
 
       if (!chat.participants.includes(sender)) {
-        console.error("❌ Sender not in chat participants:", sender, chatId);
-        socket.emit("messageError", { error: "Unauthorized" });
+        const errPayload = { error: "Unauthorized" };
+        socket.emit("messageError", errPayload);
+        if (typeof ack === "function") ack({ ok: false, ...errPayload });
         return;
       }
 
-      // Create message in DB
       const message = new messageModel({
         chatId,
         sender,
@@ -90,43 +91,45 @@ io.on("connection", (socket) => {
       });
       await message.save();
 
-      // Update lastMessage and increment unread for the OTHER participant
+      // Update lastMessage and increment unreadCount for other participants
       const otherParticipants = chat.participants.filter((p) => p !== sender);
-      const unreadUpdate = {};
+      const unreadInc = {};
       otherParticipants.forEach((p) => {
-        const current = chat.unreadCount?.get(p) || 0;
-        unreadUpdate[`unreadCount.${p}`] = current + 1;
+        unreadInc[`unreadCount.${p}`] = 1;
       });
 
       await chatModel.findByIdAndUpdate(chatId, {
-        lastMessage: message._id,
-        ...unreadUpdate,
-        updatedAt: new Date(),
+        $set: { lastMessage: message._id, updatedAt: new Date() },
+        ...(Object.keys(unreadInc).length > 0 ? { $inc: unreadInc } : {}),
       });
 
-      // Emit message to everyone in the chat room
+      // Emit to everyone currently in the chat room
       io.to(`chat:${chatId}`).emit("newMessage", message);
 
-      // Notify the other participants (for unread badge) even if not in chat room
+      // Notify other participants' personal rooms for sidebar/navbar unread badges
       otherParticipants.forEach((p) => {
-        io.to(p).emit("unreadUpdate", { chatId, senderId: sender });
+        io.to(p).emit("unreadUpdate", { chatId, senderId: sender, message });
       });
 
-      console.log(`✓ Message sent in chat ${chatId} by ${sender}`);
+      if (typeof ack === "function") ack({ ok: true, message });
     } catch (error) {
       console.error("❌ sendMessage error:", error);
-      socket.emit("messageError", { error: "Failed to send message" });
+      const errPayload = { error: "Failed to send message" };
+      socket.emit("messageError", errPayload);
+      if (typeof ack === "function") ack({ ok: false, ...errPayload });
     }
   });
 
   // Typing indicator
   socket.on("typing", ({ chatId, userId: typingUserId, isTyping }) => {
-    socket.to(`chat:${chatId}`).emit("typing", { userId: typingUserId, isTyping });
+    if (!chatId) return;
+    socket.to(`chat:${chatId}`).emit("typing", { chatId, userId: typingUserId, isTyping });
   });
 
   // Mark messages as read
   socket.on("markRead", async ({ chatId, userId: readerId }) => {
     try {
+      if (!chatId || !readerId) return;
       await messageModel.updateMany(
         { chatId, readBy: { $ne: readerId } },
         { $addToSet: { readBy: readerId } }
@@ -134,8 +137,8 @@ io.on("connection", (socket) => {
       await chatModel.findByIdAndUpdate(chatId, {
         $set: { [`unreadCount.${readerId}`]: 0 },
       });
-      // Notify chat room that messages were read
       io.to(`chat:${chatId}`).emit("messagesRead", { chatId, readerId });
+      io.to(readerId).emit("unreadCleared", { chatId });
     } catch (error) {
       console.error("markRead error:", error);
     }

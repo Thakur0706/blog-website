@@ -157,6 +157,7 @@ const getMessages = async (req, res, next) => {
     res.status(200).json({
       messages,
       hasMore: messages.length === parseInt(limit),
+      nextCursor: messages.length > 0 ? messages[0].createdAt : null,
     });
   } catch (error) {
     next(error);

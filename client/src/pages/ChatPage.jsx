@@ -1,93 +1,44 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useAuth, useUser } from "@clerk/clerk-react";
+import {
+  useQuery,
+  useInfiniteQuery,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import axios from "axios";
-import { format } from "timeago.js";
 import { useSocket } from "../context/SocketContext";
 import { useAgora } from "../hooks/useAgora";
-import {
-  Search,
-  Send,
-  X,
-  ChevronLeft,
-  MessageCircle,
-  Video,
-  VideoOff,
-  Mic,
-  MicOff,
-  PhoneOff,
-  Phone,
-  Wifi,
-  AlertCircle,
-} from "lucide-react";
-import { Link } from "react-router-dom";
+import ChatSidebar from "../ components/chat/ChatSidebar";
+import MessageBubble from "../ components/chat/MessageBubble";
+import VideoCallModal from "../ components/chat/VideoCallModal";
+import { Send, ChevronLeft, MessageCircle, Video, Loader2 } from "lucide-react";
 
-// ────────────────────────────────────────────────
-// Helpers
-// ────────────────────────────────────────────────
 const API = import.meta.env.VITE_API_URL;
+const MESSAGES_PAGE_SIZE = 30;
 
-const RemoteVideoTile = ({ remoteUser }) => {
-  const containerRef = useRef(null);
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (el && remoteUser.videoTrack && remoteUser.hasVideo) {
-      remoteUser.videoTrack.play(el);
-    }
-    return () => {
-      if (remoteUser.videoTrack) {
-        remoteUser.videoTrack.stop();
-      }
-    };
-  }, [remoteUser.videoTrack, remoteUser.hasVideo]);
-
-  return (
-    <div className="relative w-full h-full bg-gray-900 flex items-center justify-center overflow-hidden">
-      <div
-        ref={containerRef}
-        id={`remote-video-${remoteUser.uid}`}
-        className="w-full h-full"
-      />
-      {!remoteUser.hasVideo && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gray-900 text-gray-400 gap-2">
-          <VideoOff className="w-8 h-8" />
-          <span className="text-xs">Camera off</span>
-        </div>
-      )}
-    </div>
-  );
-};
-
-const getNetworkBadge = (quality) => {
-  const score = Math.max(quality?.uplink || 0, quality?.downlink || 0);
-  if (score === 0) return { label: "Connecting", dot: "bg-gray-400" };
-  if (score <= 2) return { label: "Good", dot: "bg-green-400" };
-  if (score === 3) return { label: "Fair", dot: "bg-yellow-400" };
-  return { label: "Poor", dot: "bg-red-500" };
-};
-
-// ────────────────────────────────────────────────
-// ChatPage
-// ────────────────────────────────────────────────
 const ChatPage = () => {
   const { userId, getToken } = useAuth();
   const { user } = useUser();
-  const { socket, onlineUsers, setUnreadCount } = useSocket();
+  const queryClient = useQueryClient();
+  const { socket, onlineUsers, refreshUnreadCount } = useSocket();
 
-  const [chats, setChats] = useState([]);
   const [activeChat, setActiveChat] = useState(null);
-  const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState([]);
-  const [isTyping, setIsTyping] = useState(false);
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [typingUser, setTypingUser] = useState(null);
-  const [loading, setLoading] = useState(false);
   const [mobileShowChat, setMobileShowChat] = useState(false);
 
-  // ──── Video Call State (Agora) ────
+  const messagesContainerRef = useRef(null);
+  const messagesEndRef = useRef(null);
+  const typingTimeoutRef = useRef(null);
+  const prevScrollHeightRef = useRef(0);
+  const shouldScrollBottomRef = useRef(true);
+
+  // ──── Agora Video Call State (Preserved) ────
   const [callStatus, setCallStatus] = useState("idle"); // idle | calling | receiving | active
-  const [incomingCall, setIncomingCall] = useState(null); // { channelName, chatId, from, callerName, callerImg }
+  const [incomingCall, setIncomingCall] = useState(null);
   const [callDuration, setCallDuration] = useState(0);
   const [callError, setCallError] = useState(null);
 
@@ -107,109 +58,404 @@ const ChatPage = () => {
   } = useAgora();
 
   const callTimerRef = useRef(null);
-  const callerIdRef = useRef(null); // who we are calling / who called us
+  const callerIdRef = useRef(null);
   const activeChannelRef = useRef(null);
 
-  const messagesEndRef = useRef(null);
-  const typingTimeoutRef = useRef(null);
+  // ──── Debounce User Search ────
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchQuery.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
-  // ──── Load chats ────
-  const loadChats = useCallback(async () => {
-    try {
+  // ──── React Query: Fetch Chats ────
+  const { data: chats = [], isLoading: isChatsLoading } = useQuery({
+    queryKey: ["chats"],
+    enabled: Boolean(userId),
+    queryFn: async () => {
       const token = await getToken();
       const res = await axios.get(`${API}/chats`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      
-      // Deduplicate chats on frontend (in case backend has duplicates during migration)
+
       const uniqueChats = [];
       const seenPairs = new Set();
-      
-      for (const chat of res.data) {
+      for (const chat of res.data || []) {
         if (!chat.otherUser?.clerkId) continue;
-        
-        // Create a consistent key for this chat pair
         const pairKey = [userId, chat.otherUser.clerkId].sort().join("_");
-        
         if (!seenPairs.has(pairKey)) {
           seenPairs.add(pairKey);
           uniqueChats.push(chat);
-        } else {
-          console.warn("Duplicate chat detected and filtered:", chat._id);
         }
       }
-      
-      setChats(uniqueChats);
-    } catch (e) {
-      console.error("Error loading chats:", e);
-    }
-  }, [getToken, userId]);
+      return uniqueChats;
+    },
+  });
 
-  useEffect(() => {
-    loadChats();
-  }, [loadChats]);
+  // ──── React Query: Search Users ────
+  const { data: searchResults = [], isFetching: isSearching } = useQuery({
+    queryKey: ["chatUserSearch", debouncedSearch],
+    enabled: Boolean(userId && debouncedSearch),
+    queryFn: async () => {
+      const token = await getToken();
+      const res = await axios.get(`${API}/chats/search`, {
+        params: { query: debouncedSearch },
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      return res.data || [];
+    },
+  });
 
-  // ──── Socket listeners ────
-  useEffect(() => {
-    if (!socket) return;
+  // ──── React Query: Infinite Messages Pagination ────
+  const activeChatId = activeChat?._id;
 
-    const handleNewMessage = (msg) => {
-      if (activeChat && msg.chatId === activeChat._id) {
-        // Prevent duplicate messages
-        setMessages((prev) => {
-          const exists = prev.some(m => m._id === msg._id);
-          if (exists) return prev;
-          return [...prev, msg];
-        });
-        socket.emit("markRead", { chatId: activeChat._id, userId });
+  const {
+    data: messagePages,
+    isLoading: isMessagesLoading,
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+  } = useInfiniteQuery({
+    queryKey: ["messages", activeChatId],
+    enabled: Boolean(activeChatId),
+    initialPageParam: null,
+    queryFn: async ({ pageParam }) => {
+      const token = await getToken();
+      const params = { limit: MESSAGES_PAGE_SIZE };
+      if (pageParam) params.before = pageParam;
+
+      const res = await axios.get(`${API}/chats/${activeChatId}/messages`, {
+        params,
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      const msgs = Array.isArray(res.data?.messages) ? res.data.messages : [];
+      return {
+        messages: msgs,
+        hasMore: Boolean(res.data?.hasMore),
+        nextCursor: res.data?.nextCursor || (msgs.length > 0 ? msgs[0].createdAt : null),
+      };
+    },
+    getNextPageParam: (lastPage) =>
+      lastPage.hasMore && lastPage.nextCursor ? lastPage.nextCursor : undefined,
+  });
+
+  // Pages are fetched newest-page-first, older pages appended; reverse page order so oldest is top
+  const messages = useMemo(() => {
+    if (!messagePages?.pages) return [];
+    const orderedPages = [...messagePages.pages].reverse();
+    const seen = new Set();
+    const flat = [];
+    for (const page of orderedPages) {
+      for (const msg of page.messages) {
+        const key = msg._id || msg.tempId;
+        if (!seen.has(key)) {
+          seen.add(key);
+          flat.push(msg);
+        }
       }
-      
-      // Update last message in sidebar
-      setChats((prev) =>
-        prev
+    }
+    return flat;
+  }, [messagePages]);
+
+  // ──── React Query Mutation: Create or Get Chat ────
+  const createChatMutation = useMutation({
+    mutationFn: async (targetUser) => {
+      const token = await getToken();
+      const res = await axios.post(
+        `${API}/chats`,
+        { targetUserId: targetUser.clerkId },
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      return {
+        ...res.data,
+        otherUser: targetUser,
+        unreadCount: 0,
+      };
+    },
+    onSuccess: (newChat) => {
+      queryClient.setQueryData(["chats"], (old = []) => {
+        const exists = old.some((c) => c._id === newChat._id);
+        return exists ? old : [newChat, ...old];
+      });
+      setSearchQuery("");
+      setDebouncedSearch("");
+      handleSelectChat(newChat);
+    },
+  });
+
+  // ──── React Query Mutation: Send Message (Optimistic) ────
+  const sendMessageMutation = useMutation({
+    mutationFn: async ({ chatId, content, tempId }) => {
+      if (!socket) throw new Error("Socket is not connected");
+      return new Promise((resolve, reject) => {
+        socket.emit(
+          "sendMessage",
+          { chatId, sender: userId, content },
+          (ack) => {
+            if (ack?.ok && ack.message) {
+              resolve({ message: ack.message, tempId });
+            } else {
+              reject(new Error(ack?.error || "Failed to send message"));
+            }
+          }
+        );
+      });
+    },
+    onMutate: async ({ chatId, content, tempId }) => {
+      await queryClient.cancelQueries({ queryKey: ["messages", chatId] });
+      const previousMessages = queryClient.getQueryData(["messages", chatId]);
+
+      const optimisticMsg = {
+        _id: tempId,
+        tempId,
+        chatId,
+        sender: userId,
+        content,
+        readBy: [userId],
+        createdAt: new Date().toISOString(),
+        _optimistic: true,
+      };
+
+      shouldScrollBottomRef.current = true;
+
+      queryClient.setQueryData(["messages", chatId], (old) => {
+        if (!old?.pages?.length) {
+          return {
+            pages: [{ messages: [optimisticMsg], hasMore: false, nextCursor: null }],
+            pageParams: [null],
+          };
+        }
+        const [latestPage, ...olderPages] = old.pages;
+        return {
+          ...old,
+          pages: [
+            { ...latestPage, messages: [...latestPage.messages, optimisticMsg] },
+            ...olderPages,
+          ],
+        };
+      });
+
+      queryClient.setQueryData(["chats"], (old = []) =>
+        old
           .map((c) =>
-            c._id === msg.chatId
-              ? { ...c, lastMessage: msg, updatedAt: new Date() }
+            c._id === chatId
+              ? { ...c, lastMessage: optimisticMsg, updatedAt: new Date().toISOString() }
               : c
           )
           .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))
       );
-    };
 
-    const handleTyping = ({ userId: typerId, isTyping: t }) => {
-      if (t) setTypingUser(typerId);
-      else setTypingUser(null);
-    };
-
-    const handleUnreadUpdate = ({ chatId }) => {
-      if (!activeChat || activeChat._id !== chatId) {
-        setChats((prev) =>
-          prev.map((c) =>
-            c._id === chatId ? { ...c, unreadCount: (c.unreadCount || 0) + 1 } : c
-          )
+      return { previousMessages, chatId };
+    },
+    onSuccess: ({ message, tempId }) => {
+      queryClient.setQueryData(["messages", message.chatId], (old) => {
+        if (!old?.pages?.length) return old;
+        return {
+          ...old,
+          pages: old.pages.map((page) => ({
+            ...page,
+            messages: page.messages.map((m) =>
+              m._id === tempId || m.tempId === tempId ? message : m
+            ),
+          })),
+        };
+      });
+    },
+    onError: (_err, _vars, context) => {
+      if (context?.previousMessages) {
+        queryClient.setQueryData(
+          ["messages", context.chatId],
+          context.previousMessages
         );
+      }
+    },
+  });
+
+  // ──── Select Chat & Join Room ────
+  const handleSelectChat = useCallback(
+    (chat) => {
+      if (activeChat?._id === chat._id) return;
+
+      if (activeChat && socket) {
+        socket.emit("leaveChat", activeChat._id);
+      }
+
+      shouldScrollBottomRef.current = true;
+      setTypingUser(null);
+      setActiveChat(chat);
+      setMobileShowChat(true);
+
+      if (socket) {
+        socket.emit("joinChat", chat._id);
+        socket.emit("markRead", { chatId: chat._id, userId });
+      }
+
+      queryClient.setQueryData(["chats"], (old = []) =>
+        old.map((c) => (c._id === chat._id ? { ...c, unreadCount: 0 } : c))
+      );
+      refreshUnreadCount();
+    },
+    [activeChat, socket, userId, queryClient, refreshUnreadCount]
+  );
+
+  // ──── Socket.IO Text Chat Listeners ────
+  useEffect(() => {
+    if (!socket) return;
+
+    const handleNewMessage = (msg) => {
+      shouldScrollBottomRef.current = true;
+
+      queryClient.setQueryData(["messages", msg.chatId], (old) => {
+        if (!old?.pages?.length) return old;
+        const alreadyExists = old.pages.some((p) =>
+          p.messages.some((m) => m._id === msg._id)
+        );
+        if (alreadyExists) return old;
+
+        const [latestPage, ...olderPages] = old.pages;
+        return {
+          ...old,
+          pages: [
+            { ...latestPage, messages: [...latestPage.messages, msg] },
+            ...olderPages,
+          ],
+        };
+      });
+
+      queryClient.setQueryData(["chats"], (old = []) => {
+        const exists = old.some((c) => c._id === msg.chatId);
+        if (!exists) {
+          queryClient.invalidateQueries({ queryKey: ["chats"] });
+          return old;
+        }
+        return old
+          .map((c) => {
+            if (c._id !== msg.chatId) return c;
+            const isActive = activeChatId === msg.chatId;
+            return {
+              ...c,
+              lastMessage: msg,
+              updatedAt: msg.createdAt || new Date().toISOString(),
+              unreadCount: isActive
+                ? 0
+                : msg.sender !== userId
+                ? (c.unreadCount || 0) + 1
+                : c.unreadCount,
+            };
+          })
+          .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+      });
+
+      if (activeChatId && msg.chatId === activeChatId && msg.sender !== userId) {
+        socket.emit("markRead", { chatId: activeChatId, userId });
       }
     };
 
-    const handleMessageError = ({ error }) => {
-      console.error("Message error:", error);
-      alert(`Failed to send message: ${error}`);
+    const handleTyping = ({ chatId, userId: typerId, isTyping }) => {
+      if (chatId === activeChatId && typerId !== userId) {
+        setTypingUser(isTyping ? typerId : null);
+      }
+    };
+
+    const handleMessagesRead = ({ chatId, readerId }) => {
+      queryClient.setQueryData(["messages", chatId], (old) => {
+        if (!old?.pages?.length) return old;
+        return {
+          ...old,
+          pages: old.pages.map((page) => ({
+            ...page,
+            messages: page.messages.map((m) =>
+              m.readBy?.includes(readerId)
+                ? m
+                : { ...m, readBy: [...(m.readBy || []), readerId] }
+            ),
+          })),
+        };
+      });
     };
 
     socket.on("newMessage", handleNewMessage);
     socket.on("typing", handleTyping);
-    socket.on("unreadUpdate", handleUnreadUpdate);
-    socket.on("messageError", handleMessageError);
+    socket.on("messagesRead", handleMessagesRead);
 
     return () => {
       socket.off("newMessage", handleNewMessage);
       socket.off("typing", handleTyping);
-      socket.off("unreadUpdate", handleUnreadUpdate);
-      socket.off("messageError", handleMessageError);
+      socket.off("messagesRead", handleMessagesRead);
     };
-  }, [socket, activeChat, userId]);
+  }, [socket, activeChatId, userId, queryClient]);
 
-  // ──── Call Timer ────
+  // ──── Scroll Management (Bottom on new message, Preserve on Load Older) ────
+  useEffect(() => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+
+    if (shouldScrollBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    } else if (prevScrollHeightRef.current > 0) {
+      const heightDiff = container.scrollHeight - prevScrollHeightRef.current;
+      container.scrollTop += heightDiff;
+      prevScrollHeightRef.current = 0;
+    }
+  }, [messages.length, typingUser]);
+
+  const handleLoadOlder = useCallback(async () => {
+    if (!hasNextPage || isFetchingNextPage) return;
+    const container = messagesContainerRef.current;
+    if (container) {
+      prevScrollHeightRef.current = container.scrollHeight;
+    }
+    shouldScrollBottomRef.current = false;
+    await fetchNextPage();
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
+
+  const handleMessagesScroll = useCallback(() => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    if (container.scrollTop < 40 && hasNextPage && !isFetchingNextPage) {
+      handleLoadOlder();
+    }
+  }, [hasNextPage, isFetchingNextPage, handleLoadOlder]);
+
+  // ──── Send Message & Typing Handlers ────
+  const submitMessage = () => {
+    const trimmed = input.trim();
+    if (!trimmed || !activeChatId || !socket) return;
+
+    const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    setInput("");
+    clearTimeout(typingTimeoutRef.current);
+    socket.emit("typing", { chatId: activeChatId, userId, isTyping: false });
+
+    sendMessageMutation.mutate({ chatId: activeChatId, content: trimmed, tempId });
+  };
+
+  const handleFormSubmit = (e) => {
+    e.preventDefault();
+    submitMessage();
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      submitMessage();
+    }
+  };
+
+  const handleInputChange = (e) => {
+    setInput(e.target.value);
+    if (!socket || !activeChatId) return;
+
+    socket.emit("typing", { chatId: activeChatId, userId, isTyping: true });
+    clearTimeout(typingTimeoutRef.current);
+    typingTimeoutRef.current = setTimeout(() => {
+      socket.emit("typing", { chatId: activeChatId, userId, isTyping: false });
+    }, 1500);
+  };
+
+  // ──── Agora Video Call Logic (Preserved) ────
   const startCallTimer = useCallback(() => {
     if (callTimerRef.current) clearInterval(callTimerRef.current);
     setCallDuration(0);
@@ -218,13 +464,6 @@ const ChatPage = () => {
     }, 1000);
   }, []);
 
-  const formatDuration = (seconds) => {
-    const m = Math.floor(seconds / 60).toString().padStart(2, "0");
-    const s = (seconds % 60).toString().padStart(2, "0");
-    return `${m}:${s}`;
-  };
-
-  // ──── Cleanup Call ────
   const cleanupCall = useCallback(async () => {
     if (callTimerRef.current) {
       clearInterval(callTimerRef.current);
@@ -240,7 +479,6 @@ const ChatPage = () => {
     activeChannelRef.current = null;
   }, [leaveAgora]);
 
-  // ──── Video Call Socket Listeners (Agora Signaling) ────
   useEffect(() => {
     if (!socket) return;
 
@@ -281,14 +519,12 @@ const ChatPage = () => {
     };
   }, [socket, callStatus, cleanupCall, startCallTimer]);
 
-  // Play local video once the call modal mounts or track becomes ready
   useEffect(() => {
     if ((callStatus === "calling" || callStatus === "active") && isJoined) {
       playLocalVideo("local-video-container");
     }
   }, [callStatus, isJoined, playLocalVideo]);
 
-  // Fetch short-lived Agora RTC token from backend
   const fetchAgoraToken = async (channelName, chatId) => {
     const authToken = await getToken();
     const res = await axios.post(
@@ -299,7 +535,6 @@ const ChatPage = () => {
     return res.data;
   };
 
-  // ──── Start a Call (Caller) ────
   const startCall = async () => {
     if (!activeChat?.otherUser?.clerkId || !socket) return;
 
@@ -331,7 +566,6 @@ const ChatPage = () => {
     }
   };
 
-  // ──── Accept Incoming Call ────
   const acceptCall = async () => {
     if (!incomingCall?.channelName || !socket) return;
 
@@ -358,7 +592,6 @@ const ChatPage = () => {
     }
   };
 
-  // ──── Reject / End Call ────
   const endCall = async () => {
     const remoteId = callerIdRef.current || incomingCall?.from;
     const channelName = activeChannelRef.current || incomingCall?.channelName;
@@ -368,514 +601,105 @@ const ChatPage = () => {
     await cleanupCall();
   };
 
-  // ──── Scroll to bottom ────
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
-
-  // ──── Reset global unread badge when on chat page ────
-  useEffect(() => {
-    setUnreadCount(0);
-  }, [setUnreadCount]);
-
-  // ──── Cleanup on unmount ────
-  useEffect(() => {
-    return () => {
-      // Clean up call resources on component unmount
-      if (callStatus !== "idle") {
-        cleanupCall();
-      }
-    };
-  }, []);
-
-  // ──── Select a chat ────
-  const selectChat = async (chat) => {
-    if (activeChat?._id === chat._id) return;
-
-    // Leave previous chat room
-    if (activeChat) socket?.emit("leaveChat", activeChat._id);
-
-    setActiveChat(chat);
-    setMessages([]);
-    setLoading(true);
-    setMobileShowChat(true);
-
-    try {
-      const token = await getToken();
-      const res = await axios.get(`${API}/chats/${chat._id}/messages`, {
-        headers: { Authorization: `Bearer ${token}` },
-        params: { limit: 100 }, // Load last 100 messages
-      });
-      
-      // Handle both old and new response format
-      const messageData = res.data.messages || res.data;
-      setMessages(Array.isArray(messageData) ? messageData : []);
-    } catch (e) {
-      console.error("Error loading messages:", e);
-      setMessages([]);
-    } finally {
-      setLoading(false);
-    }
-
-    // Join new chat room & mark read
-    socket?.emit("joinChat", chat._id);
-    socket?.emit("markRead", { chatId: chat._id, userId });
-
-    // Reset unread for this chat in sidebar
-    setChats((prev) =>
-      prev.map((c) => (c._id === chat._id ? { ...c, unreadCount: 0 } : c))
-    );
-  };
-
-  // ──── Search users ────
-  const handleSearch = async (q) => {
-    setSearchQuery(q);
-    if (!q.trim()) { setSearchResults([]); return; }
-    try {
-      const token = await getToken();
-      const res = await axios.get(`${API}/chats/search-users?query=${q}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      setSearchResults(res.data);
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  // ──── Start new chat ────
-  const startNewChat = async (targetUser) => {
-    try {
-      // Check if chat already exists in local state
-      const existingChat = chats.find(c => 
-        c.otherUser?.clerkId === targetUser.clerkId
-      );
-
-      if (existingChat) {
-        console.log("✓ Chat already exists, selecting it");
-        setSearchQuery("");
-        setSearchResults([]);
-        selectChat(existingChat);
-        return;
-      }
-
-      const token = await getToken();
-      const res = await axios.post(
-        `${API}/chats`,
-        { targetUserId: targetUser.clerkId },
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      
-      const newChat = {
-        ...res.data,
-        otherUser: targetUser,
-        unreadCount: 0,
-      };
-      
-      setSearchQuery("");
-      setSearchResults([]);
-      
-      // Check again if chat was added while request was in flight
-      setChats((prev) => {
-        const stillExists = prev.find((c) => c._id === newChat._id);
-        if (stillExists) {
-          selectChat(stillExists);
-          return prev;
-        }
-        const updated = [newChat, ...prev];
-        selectChat(newChat);
-        return updated;
-      });
-    } catch (e) {
-      console.error("Error starting new chat:", e);
-      if (e.response?.status === 400 && e.response?.data?.message) {
-        alert(e.response.data.message);
-      }
-    }
-  };
-
-  // ──── Send message ────
-  const sendMessage = (e) => {
-    e.preventDefault();
-    if (!input.trim() || !activeChat || !socket) return;
-
-    socket.emit("sendMessage", {
-      chatId: activeChat._id,
-      sender: userId,
-      content: input.trim(),
-    });
-
-    setInput("");
-  };
-
-  // ──── Typing indicator ────
-  const handleInputChange = (e) => {
-    setInput(e.target.value);
-    if (!socket || !activeChat) return;
-    socket.emit("typing", { chatId: activeChat._id, userId, isTyping: true });
-    clearTimeout(typingTimeoutRef.current);
-    typingTimeoutRef.current = setTimeout(() => {
-      socket.emit("typing", { chatId: activeChat._id, userId, isTyping: false });
-    }, 1500);
-  };
-
-  const isOnline = (clerkId) => onlineUsers.includes(clerkId);
-
-  const totalUnread = chats.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
+  const isOtherOnline = activeChat?.otherUser?.clerkId
+    ? onlineUsers.includes(activeChat.otherUser.clerkId)
+    : false;
 
   return (
     <div className="flex h-[calc(100dvh-120px)] md:h-[calc(100vh-120px)] rounded-2xl overflow-hidden border border-gray-200 bg-white shadow-sm relative">
+      {/* Agora Video Call Modals & Error Banner */}
+      <VideoCallModal
+        callStatus={callStatus}
+        incomingCall={incomingCall}
+        activeChat={activeChat}
+        callDuration={callDuration}
+        callError={callError}
+        agoraError={agoraError}
+        onDismissError={() => {
+          setCallError(null);
+          clearAgoraError();
+        }}
+        remoteUsers={remoteUsers}
+        isMuted={isMuted}
+        isVideoOff={isVideoOff}
+        networkQuality={networkQuality}
+        onAcceptCall={acceptCall}
+        onEndCall={endCall}
+        onToggleMute={toggleMute}
+        onToggleVideo={toggleVideo}
+      />
 
-      {/* ═══════════════════════════════════════════════ */}
-      {/* INCOMING CALL MODAL */}
-      {/* ═══════════════════════════════════════════════ */}
-      {callStatus === "receiving" && incomingCall && (
-        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-          <div className="bg-white rounded-3xl p-8 shadow-2xl flex flex-col items-center gap-5 max-w-sm w-full mx-4 animate-[slideUp_0.3s_ease-out]">
-            {/* Pulsing avatar */}
-            <div className="relative">
-              <div className="absolute inset-0 rounded-full bg-green-400 animate-ping opacity-30" style={{ margin: "-8px" }} />
-              {incomingCall.callerImg ? (
-                <img
-                  src={incomingCall.callerImg}
-                  alt="caller"
-                  className="w-20 h-20 rounded-full object-cover ring-4 ring-green-100 relative z-10"
-                />
-              ) : (
-                <div className="w-20 h-20 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white text-2xl font-bold ring-4 ring-green-100 relative z-10">
-                  {incomingCall.callerName?.[0]?.toUpperCase() || "?"}
-                </div>
-              )}
-            </div>
-            <div className="text-center">
-              <p className="text-lg font-bold text-gray-900">
-                {incomingCall.callerName || "Someone"}
-              </p>
-              <p className="text-sm text-gray-500 mt-1">Incoming Video Call…</p>
-            </div>
-            {/* Accept / Reject buttons */}
-            <div className="flex gap-6 mt-2">
-              <button
-                onClick={endCall}
-                className="w-14 h-14 rounded-full bg-red-500 hover:bg-red-600 flex items-center justify-center text-white shadow-lg transition-all hover:scale-105 active:scale-95"
-                title="Reject"
-              >
-                <PhoneOff className="w-6 h-6" />
-              </button>
-              <button
-                onClick={acceptCall}
-                className="w-14 h-14 rounded-full bg-green-500 hover:bg-green-600 flex items-center justify-center text-white shadow-lg transition-all hover:scale-105 active:scale-95"
-                title="Accept"
-              >
-                <Phone className="w-6 h-6" />
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Left Sidebar */}
+      <ChatSidebar
+        chats={chats}
+        isLoading={isChatsLoading}
+        activeChat={activeChat}
+        onSelectChat={handleSelectChat}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        searchResults={searchResults}
+        isSearching={isSearching}
+        onStartNewChat={(u) => createChatMutation.mutate(u)}
+        onlineUsers={onlineUsers}
+        mobileShowChat={mobileShowChat}
+      />
 
-      {/* ═══════════════════════════════════════════════ */}
-      {/* CALL ERROR BANNER */}
-      {/* ═══════════════════════════════════════════════ */}
-      {(callError || agoraError) && callStatus === "idle" && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 bg-red-50 border border-red-200 text-red-800 px-4 py-3 rounded-xl shadow-lg max-w-md w-[90%]">
-          <AlertCircle className="w-5 h-5 text-red-500 flex-shrink-0" />
-          <p className="text-xs font-medium flex-1">{callError || agoraError}</p>
-          <button
-            onClick={() => { setCallError(null); clearAgoraError(); }}
-            className="text-red-400 hover:text-red-600"
-            title="Dismiss"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
-      {/* ═══════════════════════════════════════════════ */}
-      {/* ACTIVE CALL — FLOATING WINDOW (AGORA) */}
-      {/* ═══════════════════════════════════════════════ */}
-      {(callStatus === "calling" || callStatus === "active") && (
-        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
-          <div className="w-[90%] max-w-[540px] rounded-2xl overflow-hidden shadow-2xl border border-white/10 flex flex-col bg-gray-900">
-            {/* Remote video area (supports 1-on-1 or small group grid) */}
-            <div className="relative w-full aspect-[4/3] bg-black">
-              {remoteUsers.length > 0 ? (
-                <div
-                  className={`w-full h-full grid gap-1 ${
-                    remoteUsers.length === 1
-                      ? "grid-cols-1"
-                      : remoteUsers.length <= 4
-                      ? "grid-cols-2"
-                      : "grid-cols-3"
-                  }`}
-                >
-                  {remoteUsers.map((remoteUser) => (
-                    <RemoteVideoTile key={remoteUser.uid} remoteUser={remoteUser} />
-                  ))}
-                </div>
-              ) : (
-                <div className="absolute inset-0 flex flex-col items-center justify-center text-white gap-3 bg-gray-900">
-                  <div className="w-16 h-16 rounded-full bg-white/10 backdrop-blur flex items-center justify-center">
-                    {activeChat?.otherUser?.img ? (
-                      <img
-                        src={activeChat.otherUser.img}
-                        alt=""
-                        className="w-14 h-14 rounded-full object-cover"
-                      />
-                    ) : (
-                      <span className="text-xl font-bold">
-                        {activeChat?.otherUser?.username?.[0]?.toUpperCase() || "?"}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-base font-semibold">
-                    {callStatus === "calling"
-                      ? `Calling ${activeChat?.otherUser?.username || "..."}`
-                      : "Waiting for participant..."}
-                  </p>
-                  <div className="flex gap-1.5">
-                    <span className="w-2 h-2 bg-white rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
-                    <span className="w-2 h-2 bg-white rounded-full animate-bounce" style={{ animationDelay: "150ms" }} />
-                    <span className="w-2 h-2 bg-white rounded-full animate-bounce" style={{ animationDelay: "300ms" }} />
-                  </div>
-                </div>
-              )}
-
-              {/* Call duration & network quality badges */}
-              <div className="absolute top-3 left-3 right-3 flex items-center justify-between pointer-events-none">
-                <div className="flex items-center gap-1.5 bg-black/60 backdrop-blur-sm text-white text-xs px-2.5 py-1 rounded-full">
-                  <span className={`w-2 h-2 rounded-full ${getNetworkBadge(networkQuality).dot}`} />
-                  <Wifi className="w-3 h-3" />
-                  <span>{getNetworkBadge(networkQuality).label}</span>
-                </div>
-                {callStatus === "active" && (
-                  <div className="bg-black/60 backdrop-blur-sm text-white text-xs font-mono px-3 py-1 rounded-full">
-                    {formatDuration(callDuration)}
-                  </div>
-                )}
-              </div>
-
-              {/* Local video PiP */}
-              <div className="absolute bottom-3 right-3 w-24 h-32 rounded-xl overflow-hidden shadow-lg border border-white/20 bg-gray-800">
-                <div
-                  id="local-video-container"
-                  className="w-full h-full"
-                />
-                {isVideoOff && (
-                  <div className="absolute inset-0 bg-gray-800 flex items-center justify-center">
-                    <VideoOff className="w-5 h-5 text-gray-500" />
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Call Controls Bar */}
-            <div className="flex items-center justify-center gap-3 py-3 bg-gray-900">
-              {/* Toggle Mute */}
-              <button
-                onClick={toggleMute}
-                className={`w-10 h-10 rounded-full flex items-center justify-center transition-all hover:scale-105 active:scale-95 ${
-                  isMuted
-                    ? "bg-white text-gray-900"
-                    : "bg-white/15 text-white hover:bg-white/25"
-                }`}
-                title={isMuted ? "Unmute" : "Mute"}
-              >
-                {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-              </button>
-
-              {/* Toggle Video */}
-              <button
-                onClick={toggleVideo}
-                className={`w-10 h-10 rounded-full flex items-center justify-center transition-all hover:scale-105 active:scale-95 ${
-                  isVideoOff
-                    ? "bg-white text-gray-900"
-                    : "bg-white/15 text-white hover:bg-white/25"
-                }`}
-                title={isVideoOff ? "Turn on camera" : "Turn off camera"}
-              >
-                {isVideoOff ? <VideoOff className="w-4 h-4" /> : <Video className="w-4 h-4" />}
-              </button>
-
-              {/* End Call */}
-              <button
-                onClick={endCall}
-                className="w-11 h-11 rounded-full bg-red-500 hover:bg-red-600 flex items-center justify-center text-white transition-all hover:scale-105 active:scale-95 shadow-lg shadow-red-500/30"
-                title="End Call"
-              >
-                <PhoneOff className="w-5 h-5" />
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── LEFT SIDEBAR ── */}
-      <div
-        className={`
-          flex flex-col border-r border-gray-100 bg-white
-          w-full md:w-80 flex-shrink-0
-          ${mobileShowChat ? "hidden md:flex" : "flex"}
-        `}
-      >
-        {/* Header */}
-        <div className="p-4 border-b border-gray-100">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-lg font-bold text-gray-900">Messages</h2>
-            {totalUnread > 0 && (
-              <span className="bg-blue-500 text-white text-xs font-bold rounded-full px-2 py-0.5 min-w-[20px] text-center">
-                {totalUnread}
-              </span>
-            )}
-          </div>
-          {/* Search box */}
-          <div className="relative">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-            <input
-              value={searchQuery}
-              onChange={(e) => handleSearch(e.target.value)}
-              placeholder="Search people..."
-              className="w-full pl-9 pr-4 py-2 rounded-xl bg-gray-100 text-sm text-gray-700 placeholder-gray-400 outline-none focus:ring-2 focus:ring-blue-100"
-            />
-            {searchQuery && (
-              <button
-                onClick={() => { setSearchQuery(""); setSearchResults([]); }}
-                className="absolute right-3 top-1/2 -translate-y-1/2"
-              >
-                <X className="w-4 h-4 text-gray-400" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Search Results */}
-        {searchResults.length > 0 && (
-          <div className="border-b border-gray-100">
-            <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide px-4 pt-3 pb-1">
-              People
-            </p>
-            {searchResults.map((u) => (
-              <button
-                key={u.clerkId}
-                onClick={() => startNewChat(u)}
-                className="w-full flex items-center gap-3 px-4 py-2.5 hover:bg-gray-50 transition-colors"
-              >
-                <div className="relative flex-shrink-0">
-                  {u.img ? (
-                    <img src={u.img} alt={u.username} className="w-10 h-10 rounded-full object-cover" />
-                  ) : (
-                    <div className="w-10 h-10 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white font-bold text-sm">
-                      {u.username[0]?.toUpperCase()}
-                    </div>
-                  )}
-                  {isOnline(u.clerkId) && (
-                    <span className="absolute bottom-0 right-0 w-3 h-3 bg-green-400 border-2 border-white rounded-full" />
-                  )}
-                </div>
-                <span className="text-sm font-medium text-gray-800">{u.username}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* Chat list */}
-        <div className="flex-1 overflow-y-auto">
-          {chats.length === 0 && !searchQuery && (
-            <div className="flex flex-col items-center justify-center h-full text-gray-400 p-8 text-center">
-              <MessageCircle className="w-12 h-12 mb-3 opacity-30" />
-              <p className="text-sm">No conversations yet. Search for a user to start chatting!</p>
-            </div>
-          )}
-          {chats.map((chat) => {
-            const other = chat.otherUser;
-            const isActive = activeChat?._id === chat._id;
-            const online = isOnline(other?.clerkId);
-            return (
-              <button
-                key={chat._id}
-                onClick={() => selectChat(chat)}
-                className={`w-full flex items-center gap-3 px-4 py-3 transition-colors
-                  ${isActive ? "bg-blue-50" : "hover:bg-gray-50"}
-                `}
-              >
-                <div className="relative flex-shrink-0">
-                  {other?.img ? (
-                    <img src={other.img} alt={other.username} className="w-12 h-12 rounded-full object-cover" />
-                  ) : (
-                    <div className="w-12 h-12 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white font-bold">
-                      {other?.username?.[0]?.toUpperCase() || "?"}
-                    </div>
-                  )}
-                  {online && (
-                    <span className="absolute bottom-0.5 right-0.5 w-3 h-3 bg-green-400 border-2 border-white rounded-full" />
-                  )}
-                </div>
-                <div className="flex-1 min-w-0 text-left">
-                  <div className="flex items-center justify-between">
-                    <span className={`text-sm font-semibold truncate ${chat.unreadCount > 0 ? "text-gray-900" : "text-gray-700"}`}>
-                      {other?.username || "Unknown"}
-                    </span>
-                    <span className="text-xs text-gray-400 flex-shrink-0 ml-2">
-                      {chat.lastMessage ? format(chat.lastMessage.createdAt) : ""}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between mt-0.5">
-                    <p className={`text-xs truncate ${chat.unreadCount > 0 ? "font-semibold text-gray-800" : "text-gray-400"}`}>
-                      {chat.lastMessage?.sharedPost?.title
-                        ? `📰 ${chat.lastMessage.sharedPost.title}`
-                        : chat.lastMessage?.content || "Start a conversation"}
-                    </p>
-                    {chat.unreadCount > 0 && (
-                      <span className="bg-blue-500 text-white text-xs font-bold rounded-full px-1.5 py-0.5 min-w-[18px] text-center flex-shrink-0 ml-1">
-                        {chat.unreadCount}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* ── RIGHT CHAT PANEL ── */}
-      <div
-        className={`
-          flex-1 flex flex-col
-          ${mobileShowChat ? "flex" : "hidden md:flex"}
-        `}
+      {/* Right Pane: Message Area */}
+      <main
+        className={`flex-1 flex flex-col min-w-0 ${
+          mobileShowChat ? "flex" : "hidden md:flex"
+        }`}
       >
         {activeChat ? (
           <>
             {/* Chat Header */}
-            <div className="flex items-center gap-3 px-4 py-3 border-b border-gray-100 bg-white">
+            <header className="flex items-center gap-3 px-4 py-3 border-b border-gray-100 bg-white">
               <button
+                type="button"
                 className="md:hidden text-gray-500 mr-1"
-                onClick={() => { setMobileShowChat(false); socket?.emit("leaveChat", activeChat._id); setActiveChat(null); }}
+                onClick={() => {
+                  setMobileShowChat(false);
+                  socket?.emit("leaveChat", activeChat._id);
+                  setActiveChat(null);
+                }}
+                aria-label="Back to chats"
               >
                 <ChevronLeft className="w-5 h-5" />
               </button>
-              <div className="relative">
+
+              <div className="relative flex-shrink-0">
                 {activeChat.otherUser?.img ? (
-                  <img src={activeChat.otherUser.img} alt="" className="w-10 h-10 rounded-full object-cover" />
+                  <img
+                    src={activeChat.otherUser.img}
+                    alt={activeChat.otherUser.username}
+                    className="w-10 h-10 rounded-full object-cover"
+                  />
                 ) : (
-                  <div className="w-10 h-10 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white font-bold">
+                  <div className="w-10 h-10 rounded-full bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center text-white font-bold">
                     {activeChat.otherUser?.username?.[0]?.toUpperCase() || "?"}
                   </div>
                 )}
-                {isOnline(activeChat.otherUser?.clerkId) && (
+                {isOtherOnline && (
                   <span className="absolute bottom-0 right-0 w-3 h-3 bg-green-400 border-2 border-white rounded-full" />
                 )}
               </div>
-              <div className="flex-1">
-                <p className="font-semibold text-gray-900 text-sm">{activeChat.otherUser?.username || "Unknown"}</p>
+
+              <div className="flex-1 min-w-0">
+                <p className="font-semibold text-gray-900 text-sm truncate">
+                  {activeChat.otherUser?.username || "Unknown"}
+                </p>
                 <p className="text-xs text-gray-400">
-                  {isOnline(activeChat.otherUser?.clerkId)
+                  {typingUser
+                    ? "Typing..."
+                    : isOtherOnline
                     ? "🟢 Online"
                     : "Offline"}
                 </p>
               </div>
-              {/* ──── VIDEO CALL BUTTON ──── */}
+
+              {/* Start Video Call Button (Agora) */}
               <button
+                type="button"
                 onClick={startCall}
                 disabled={callStatus !== "idle"}
                 className="w-10 h-10 rounded-full bg-blue-50 hover:bg-blue-100 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors group"
@@ -883,97 +707,128 @@ const ChatPage = () => {
               >
                 <Video className="w-5 h-5 text-blue-600 group-hover:text-blue-700" />
               </button>
-            </div>
+            </header>
 
-            {/* Messages */}
-            <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 bg-gray-50">
-              {loading && (
-                <div className="flex justify-center py-10">
-                  <div className="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+            {/* Message Feed */}
+            <div
+              ref={messagesContainerRef}
+              onScroll={handleMessagesScroll}
+              className="flex-1 overflow-y-auto px-4 py-4 space-y-3 bg-gray-50"
+            >
+              {/* Load Older Messages */}
+              {hasNextPage && (
+                <div className="flex justify-center pb-2">
+                  <button
+                    type="button"
+                    onClick={handleLoadOlder}
+                    disabled={isFetchingNextPage}
+                    className="text-xs font-medium text-blue-600 hover:text-blue-700 bg-white border border-gray-200 rounded-full px-3 py-1 shadow-sm disabled:opacity-50 flex items-center gap-1.5"
+                  >
+                    {isFetchingNextPage ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        Loading older messages...
+                      </>
+                    ) : (
+                      "Load older messages"
+                    )}
+                  </button>
                 </div>
               )}
-              {messages.map((msg) => {
-                const isMine = msg.sender === userId;
-                return (
-                  <div key={msg._id} className={`flex ${isMine ? "justify-end" : "justify-start"}`}>
-                    <div className={`max-w-xs lg:max-w-md ${isMine ? "items-end" : "items-start"} flex flex-col gap-1`}>
-                      {/* Shared Post Card */}
-                      {msg.sharedPost?.postId && (
-                        <Link
-                          to={`/${msg.sharedPost.slug}`}
-                          className={`block rounded-2xl overflow-hidden border border-gray-200 bg-white shadow-sm w-64 hover:shadow-md transition-shadow ${isMine ? "self-end" : "self-start"}`}
-                        >
-                          {msg.sharedPost.img && (
-                            <img src={msg.sharedPost.img} alt="" className="w-full h-32 object-cover" />
-                          )}
-                          <div className="p-3">
-                            <p className="text-xs font-bold text-gray-800 line-clamp-2">{msg.sharedPost.title}</p>
-                            {msg.sharedPost.desc && (
-                              <p className="text-xs text-gray-500 mt-1 line-clamp-2">{msg.sharedPost.desc}</p>
-                            )}
-                          </div>
-                        </Link>
-                      )}
-                      {/* Text bubble */}
-                      {msg.content && (
-                        <div
-                          className={`px-4 py-2.5 rounded-2xl text-sm leading-relaxed shadow-sm break-words
-                            ${isMine
-                              ? "bg-blue-500 text-white rounded-br-sm"
-                              : "bg-white text-gray-800 rounded-bl-sm border border-gray-100"
-                            }
-                          `}
-                        >
-                          {msg.content}
-                        </div>
-                      )}
-                      <span className="text-xs text-gray-400 px-1">{format(msg.createdAt)}</span>
+
+              {/* Message Skeleton Loader */}
+              {isMessagesLoading ? (
+                <div className="space-y-4 py-2">
+                  {[1, 2, 3, 4].map((n) => (
+                    <div
+                      key={n}
+                      className={`flex ${n % 2 === 0 ? "justify-end" : "justify-start"} animate-pulse`}
+                    >
+                      <div
+                        className={`h-10 rounded-2xl ${
+                          n % 2 === 0 ? "w-48 bg-blue-100" : "w-56 bg-gray-200"
+                        }`}
+                      />
                     </div>
-                  </div>
-                );
-              })}
-              {typingUser && typingUser !== userId && (
+                  ))}
+                </div>
+              ) : messages.length === 0 ? (
+                <div className="flex flex-col items-center justify-center h-full text-gray-400 text-center py-12">
+                  <MessageCircle className="w-12 h-12 mb-3 opacity-25" />
+                  <p className="text-sm font-medium text-gray-500">No messages yet</p>
+                  <p className="text-xs mt-1">
+                    Say hello to {activeChat.otherUser?.username || "them"}!
+                  </p>
+                </div>
+              ) : (
+                messages.map((msg) => (
+                  <MessageBubble
+                    key={msg._id || msg.tempId}
+                    message={msg}
+                    isMine={msg.sender === userId}
+                    otherUserId={activeChat.otherUser?.clerkId}
+                  />
+                ))
+              )}
+
+              {/* Typing Indicator */}
+              {typingUser && (
                 <div className="flex justify-start">
                   <div className="bg-white border border-gray-100 rounded-2xl rounded-bl-sm px-4 py-2.5 shadow-sm">
                     <div className="flex gap-1 items-center">
-                      <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
-                      <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: "150ms" }} />
-                      <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: "300ms" }} />
+                      <span
+                        className="w-2 h-2 bg-gray-400 rounded-full animate-bounce"
+                        style={{ animationDelay: "0ms" }}
+                      />
+                      <span
+                        className="w-2 h-2 bg-gray-400 rounded-full animate-bounce"
+                        style={{ animationDelay: "150ms" }}
+                      />
+                      <span
+                        className="w-2 h-2 bg-gray-400 rounded-full animate-bounce"
+                        style={{ animationDelay: "300ms" }}
+                      />
                     </div>
                   </div>
                 </div>
               )}
+
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Input */}
+            {/* Input Area */}
             <form
-              onSubmit={sendMessage}
-              className="flex items-center gap-2 px-4 py-3 border-t border-gray-100 bg-white"
+              onSubmit={handleFormSubmit}
+              className="flex items-end gap-2 px-4 py-3 border-t border-gray-100 bg-white"
             >
-              <input
+              <textarea
+                rows={1}
                 value={input}
                 onChange={handleInputChange}
+                onKeyDown={handleKeyDown}
                 placeholder={`Message ${activeChat.otherUser?.username || ""}...`}
-                className="flex-1 px-4 py-2.5 rounded-full bg-gray-100 text-sm text-gray-800 placeholder-gray-400 outline-none focus:ring-2 focus:ring-blue-200"
+                className="flex-1 px-4 py-2.5 rounded-2xl bg-gray-100 text-sm text-gray-800 placeholder-gray-400 outline-none focus:ring-2 focus:ring-blue-200 resize-none max-h-32"
               />
               <button
                 type="submit"
                 disabled={!input.trim()}
-                className="w-10 h-10 rounded-full bg-blue-500 hover:bg-blue-600 disabled:bg-gray-200 flex items-center justify-center transition-colors flex-shrink-0"
+                className="w-10 h-10 rounded-full bg-blue-600 hover:bg-blue-700 disabled:bg-gray-200 flex items-center justify-center transition-colors flex-shrink-0"
+                aria-label="Send message"
               >
                 <Send className="w-4 h-4 text-white" />
               </button>
             </form>
           </>
         ) : (
-          <div className="flex-1 flex flex-col items-center justify-center text-gray-400 bg-gray-50">
+          <div className="flex-1 flex flex-col items-center justify-center text-gray-400 bg-gray-50 p-6 text-center">
             <MessageCircle className="w-16 h-16 mb-4 opacity-20" />
-            <p className="text-base font-medium">Select a conversation</p>
-            <p className="text-sm mt-1 opacity-70">or search for a user to start chatting</p>
+            <p className="text-base font-medium text-gray-600">Select a conversation</p>
+            <p className="text-sm mt-1 opacity-80">
+              Choose an existing chat or search for a user to start messaging
+            </p>
           </div>
         )}
-      </div>
+      </main>
     </div>
   );
 };

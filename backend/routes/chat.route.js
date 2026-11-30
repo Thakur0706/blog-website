@@ -14,6 +14,7 @@ const chatRouter = express.Router();
 chatRouter.get("/", requireAuth(), getChats);
 chatRouter.post("/", requireAuth(), getOrCreateChat);
 chatRouter.get("/unread", requireAuth(), getUnreadCount);
+chatRouter.get("/search", requireAuth(), searchUsers);
 chatRouter.get("/search-users", requireAuth(), searchUsers);
 chatRouter.get("/admin/duplicate-stats", getDuplicateStats); // Admin endpoint
 chatRouter.get("/:chatId/messages", requireAuth(), getMessages);
