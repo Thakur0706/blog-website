@@ -92,18 +92,55 @@ const syncUser = async (req, res) => {
       clerkUser.emailAddresses[0]?.emailAddress ||
       "user_" + clerkUserId.slice(-6);
 
-    const user = await userModel.findOneAndUpdate(
-      { clerkId: clerkUserId },
-      {
-        $setOnInsert: {
-          clerkId: clerkUserId,
-          username,
-          email: clerkUser.emailAddresses[0]?.emailAddress || "",
-          img: clerkUser.imageUrl || null,
-        },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    const email = clerkUser.emailAddresses?.[0]?.emailAddress || `${clerkUserId}@placeholder.local`;
+    const img = clerkUser.imageUrl || null;
+
+    let user = await userModel.findOne({ clerkId: clerkUserId });
+
+    if (!user && email) {
+      // If the user previously existed with the same email (e.g., recreated Clerk account), re-link clerkId
+      user = await userModel.findOneAndUpdate(
+        { email },
+        { $set: { clerkId: clerkUserId, img } },
+        { new: true }
+      );
+    }
+
+    if (!user) {
+      try {
+        user = await userModel.findOneAndUpdate(
+          { clerkId: clerkUserId },
+          {
+            $setOnInsert: {
+              clerkId: clerkUserId,
+              username,
+              email,
+              img,
+            },
+          },
+          { upsert: true, new: true, setDefaultsOnInsert: true }
+        );
+      } catch (dupErr) {
+        if (dupErr.code === 11000) {
+          // Username collision: append short clerkId suffix
+          const fallbackUsername = `${username}_${clerkUserId.slice(-6)}`;
+          user = await userModel.findOneAndUpdate(
+            { clerkId: clerkUserId },
+            {
+              $setOnInsert: {
+                clerkId: clerkUserId,
+                username: fallbackUsername,
+                email,
+                img,
+              },
+            },
+            { upsert: true, new: true, setDefaultsOnInsert: true }
+          );
+        } else {
+          throw dupErr;
+        }
+      }
+    }
 
     res.status(200).json({ message: "User synced", user });
   } catch (error) {

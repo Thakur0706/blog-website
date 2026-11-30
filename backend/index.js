@@ -251,6 +251,7 @@ app.use("/chats", chatRouter);
 app.use("/api/agora", agoraRouter);
 
 app.use((error, req, res, next) => {
+  console.error("Unhandled route error:", req.method, req.originalUrl, error);
   res.status(error.status || 500).json({
     message: error.message || "Something went wrong",
   });

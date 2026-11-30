@@ -8,6 +8,11 @@ const chatSchema = new mongoose.Schema(
         required: true,
       },
     ],
+    participantsKey: {
+      type: String,
+      unique: true,
+      sparse: true,
+    },
     lastMessage: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Message",
@@ -21,14 +26,14 @@ const chatSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// Create a compound index to ensure unique chat between two users
-// Sort participants to ensure consistent ordering
-chatSchema.index({ participants: 1 }, { unique: true });
+// Non-unique index for fast participant lookups
+chatSchema.index({ participants: 1 });
 
-// Pre-save hook to sort participants for consistency
+// Pre-save hook to sort participants and build deterministic participantsKey
 chatSchema.pre("save", function (next) {
-  if (this.participants && this.participants.length === 2) {
+  if (this.participants && this.participants.length > 0) {
     this.participants.sort();
+    this.participantsKey = this.participants.join("_");
   }
   next();
 });
