@@ -14,6 +14,7 @@
     "@imagekit/react": "^5.0.1",
     "@tailwindcss/vite": "^4.1.18",
     "@tanstack/react-query": "^5.90.16",
+    "agora-rtc-sdk-ng": "^4.24.10",
     "axios": "^1.13.2",
     "highlight.js": "^11.11.1",
     "imagekitio-react": "^4.3.0",

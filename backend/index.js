@@ -6,6 +6,7 @@ const { userRouter } = require("./routes/user.route");
 const { postRouter } = require("./routes/post.route");
 const { commentRouter } = require("./routes/comment.route");
 const { chatRouter } = require("./routes/chat.route");
+const { agoraRouter } = require("./routes/agora.route");
 const { connectDb } = require("./lib/connectDb");
 const { webhookRouter } = require("./routes/webhook.route");
 const cors = require("cors");
@@ -140,55 +141,46 @@ io.on("connection", (socket) => {
     }
   });
 
-  // ──── Video Call Signaling (Optimized) ────
+  // ──── Agora Video Call Signaling ────
 
-  // Initiate a call
-  socket.on("callUser", ({ userToCall, signalData, from, callerName, callerImg }) => {
-    console.log(`📞 Call from ${from} to ${userToCall}`);
+  // Initiate a call invitation with Agora channelName
+  socket.on("callUser", ({ userToCall, channelName, chatId, from, callerName, callerImg }) => {
+    console.log(`📞 Agora call invitation from ${from} to ${userToCall} (channel: ${channelName})`);
     const targetSocketId = onlineUsers.get(userToCall);
 
     if (targetSocketId) {
-      // Send to specific socket instead of room for immediate delivery
       io.to(targetSocketId).emit("callUser", {
-        signal: signalData,
+        isCallInvitation: true,
+        channelName,
+        chatId,
         from,
         callerName,
         callerImg,
       });
-      console.log(`✓ Call signal sent to ${userToCall}`);
+      console.log(`✓ Call invitation sent to ${userToCall}`);
     } else {
-      // User offline, notify caller
       socket.emit("callFailed", { reason: "User is offline" });
       console.log(`✗ User ${userToCall} is offline`);
     }
   });
 
-  // Answer a call
-  socket.on("answerCall", ({ to, signal }) => {
-    console.log(`✓ Call answered, sending answer to ${to}`);
+  // Answer a call invitation
+  socket.on("answerCall", ({ to, channelName }) => {
+    console.log(`✓ Call accepted for channel ${channelName}, notifying ${to}`);
     const targetSocketId = onlineUsers.get(to);
 
     if (targetSocketId) {
-      io.to(targetSocketId).emit("callAccepted", { signal });
+      io.to(targetSocketId).emit("callAccepted", { channelName, from: userId });
     }
   });
 
-  // Exchange ICE candidates
-  socket.on("iceCandidate", ({ to, candidate }) => {
+  // End / reject call
+  socket.on("endCall", ({ to, channelName }) => {
+    console.log(`📴 Call ended for channel ${channelName || "unknown"}, notifying ${to}`);
     const targetSocketId = onlineUsers.get(to);
 
     if (targetSocketId) {
-      io.to(targetSocketId).emit("iceCandidate", { candidate });
-    }
-  });
-
-  // End call
-  socket.on("endCall", ({ to }) => {
-    console.log(`📴 Call ended, notifying ${to}`);
-    const targetSocketId = onlineUsers.get(to);
-
-    if (targetSocketId) {
-      io.to(targetSocketId).emit("callEnded");
+      io.to(targetSocketId).emit("callEnded", { channelName, from: userId });
     }
   });
 
@@ -219,6 +211,7 @@ app.use("/users", userRouter);
 app.use("/posts", postRouter);
 app.use("/comments", commentRouter);
 app.use("/chats", chatRouter);
+app.use("/api/agora", agoraRouter);
 
 app.use((error, req, res, next) => {
   res.status(error.status || 500).json({

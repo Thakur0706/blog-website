@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { useAuth } from "@clerk/clerk-react";
+import { useAuth, useUser } from "@clerk/clerk-react";
 import axios from "axios";
 import { format } from "timeago.js";
 import { useSocket } from "../context/SocketContext";
+import { useAgora } from "../hooks/useAgora";
 import {
   Search,
   Send,
@@ -15,6 +16,8 @@ import {
   MicOff,
   PhoneOff,
   Phone,
+  Wifi,
+  AlertCircle,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 
@@ -23,15 +26,44 @@ import { Link } from "react-router-dom";
 // ────────────────────────────────────────────────
 const API = import.meta.env.VITE_API_URL;
 
-const ICE_SERVERS = {
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" },
-    { urls: "stun:stun2.l.google.com:19302" },
-    { urls: "stun:stun3.l.google.com:19302" },
-    { urls: "stun:stun4.l.google.com:19302" },
-  ],
-  iceCandidatePoolSize: 10,
+const RemoteVideoTile = ({ remoteUser }) => {
+  const containerRef = useRef(null);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (el && remoteUser.videoTrack && remoteUser.hasVideo) {
+      remoteUser.videoTrack.play(el);
+    }
+    return () => {
+      if (remoteUser.videoTrack) {
+        remoteUser.videoTrack.stop();
+      }
+    };
+  }, [remoteUser.videoTrack, remoteUser.hasVideo]);
+
+  return (
+    <div className="relative w-full h-full bg-gray-900 flex items-center justify-center overflow-hidden">
+      <div
+        ref={containerRef}
+        id={`remote-video-${remoteUser.uid}`}
+        className="w-full h-full"
+      />
+      {!remoteUser.hasVideo && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gray-900 text-gray-400 gap-2">
+          <VideoOff className="w-8 h-8" />
+          <span className="text-xs">Camera off</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const getNetworkBadge = (quality) => {
+  const score = Math.max(quality?.uplink || 0, quality?.downlink || 0);
+  if (score === 0) return { label: "Connecting", dot: "bg-gray-400" };
+  if (score <= 2) return { label: "Good", dot: "bg-green-400" };
+  if (score === 3) return { label: "Fair", dot: "bg-yellow-400" };
+  return { label: "Poor", dot: "bg-red-500" };
 };
 
 // ────────────────────────────────────────────────
@@ -39,6 +71,7 @@ const ICE_SERVERS = {
 // ────────────────────────────────────────────────
 const ChatPage = () => {
   const { userId, getToken } = useAuth();
+  const { user } = useUser();
   const { socket, onlineUsers, setUnreadCount } = useSocket();
 
   const [chats, setChats] = useState([]);
@@ -52,20 +85,30 @@ const ChatPage = () => {
   const [loading, setLoading] = useState(false);
   const [mobileShowChat, setMobileShowChat] = useState(false);
 
-  // ──── Video Call State ────
+  // ──── Video Call State (Agora) ────
   const [callStatus, setCallStatus] = useState("idle"); // idle | calling | receiving | active
-  const [incomingCall, setIncomingCall] = useState(null); // { signal, from, callerName, callerImg }
-  const [isMuted, setIsMuted] = useState(false);
-  const [isVideoOff, setIsVideoOff] = useState(false);
+  const [incomingCall, setIncomingCall] = useState(null); // { channelName, chatId, from, callerName, callerImg }
   const [callDuration, setCallDuration] = useState(0);
-  const [remoteStream, setRemoteStream] = useState(null);
+  const [callError, setCallError] = useState(null);
 
-  const localVideoRef = useRef(null);
-  const remoteVideoRef = useRef(null);
-  const peerConnectionRef = useRef(null);
-  const localStreamRef = useRef(null);
+  const {
+    initialize: initializeAgora,
+    leave: leaveAgora,
+    playLocalVideo,
+    toggleMute,
+    toggleVideo,
+    remoteUsers,
+    isJoined,
+    isMuted,
+    isVideoOff,
+    networkQuality,
+    error: agoraError,
+    clearError: clearAgoraError,
+  } = useAgora();
+
   const callTimerRef = useRef(null);
   const callerIdRef = useRef(null); // who we are calling / who called us
+  const activeChannelRef = useRef(null);
 
   const messagesEndRef = useRef(null);
   const typingTimeoutRef = useRef(null);
@@ -166,105 +209,14 @@ const ChatPage = () => {
     };
   }, [socket, activeChat, userId]);
 
-  // ──── Video Call Socket Listeners ────
-  useEffect(() => {
-    if (!socket) return;
-
-    // Someone is calling us
-    const handleIncomingCall = ({ signal, from, callerName, callerImg }) => {
-      console.log("📞 Incoming call from:", from);
-      // Only show if we're not already in a call
-      if (callStatus === "idle") {
-        setIncomingCall({ signal, from, callerName, callerImg });
-        setCallStatus("receiving");
-      } else {
-        console.log("⚠️ Already in a call, rejecting new call");
-        socket.emit("endCall", { to: from });
-      }
-    };
-
-    // Our call was accepted
-    const handleCallAccepted = async ({ signal }) => {
-      console.log("✅ Call accepted, setting remote description");
-      try {
-        const pc = peerConnectionRef.current;
-        if (pc && signal && pc.signalingState !== "stable") {
-          await pc.setRemoteDescription(new RTCSessionDescription(signal));
-          setCallStatus("active");
-          startCallTimer();
-          console.log("✓ Remote description set successfully");
-        }
-      } catch (err) {
-        console.error("❌ Error setting remote description:", err);
-        cleanupCall();
-      }
-    };
-
-    // ICE candidate from the other peer
-    const handleIceCandidate = async ({ candidate }) => {
-      try {
-        const pc = peerConnectionRef.current;
-        if (pc && candidate && pc.remoteDescription) {
-          await pc.addIceCandidate(new RTCIceCandidate(candidate));
-          console.log("✓ ICE candidate added");
-        }
-      } catch (err) {
-        console.error("❌ Error adding ICE candidate:", err);
-      }
-    };
-
-    // Other user ended the call
-    const handleCallEnded = () => {
-      console.log("📴 Call ended by remote peer");
-      cleanupCall();
-    };
-
-    // Call failed (user offline, etc.)
-    const handleCallFailed = ({ reason }) => {
-      console.log("❌ Call failed:", reason);
-      alert(`Call failed: ${reason}`);
-      cleanupCall();
-    };
-
-    socket.on("callUser", handleIncomingCall);
-    socket.on("callAccepted", handleCallAccepted);
-    socket.on("iceCandidate", handleIceCandidate);
-    socket.on("callEnded", handleCallEnded);
-    socket.on("callFailed", handleCallFailed);
-
-    return () => {
-      socket.off("callUser", handleIncomingCall);
-      socket.off("callAccepted", handleCallAccepted);
-      socket.off("iceCandidate", handleIceCandidate);
-      socket.off("callEnded", handleCallEnded);
-      socket.off("callFailed", handleCallFailed);
-    };
-  }, [socket, callStatus]);
-
-  // ──── Sync streams to video elements after render ────
-  useEffect(() => {
-    if (localStreamRef.current && localVideoRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current;
-      // Ensure video plays
-      localVideoRef.current.play().catch(err => console.log("Local video play error:", err));
-    }
-  }, [callStatus, localStreamRef.current]);
-
-  useEffect(() => {
-    if (remoteStream && remoteVideoRef.current) {
-      remoteVideoRef.current.srcObject = remoteStream;
-      // Ensure video plays
-      remoteVideoRef.current.play().catch(err => console.log("Remote video play error:", err));
-    }
-  }, [remoteStream]);
-
   // ──── Call Timer ────
-  const startCallTimer = () => {
+  const startCallTimer = useCallback(() => {
+    if (callTimerRef.current) clearInterval(callTimerRef.current);
     setCallDuration(0);
     callTimerRef.current = setInterval(() => {
       setCallDuration((prev) => prev + 1);
     }, 1000);
-  };
+  }, []);
 
   const formatDuration = (seconds) => {
     const m = Math.floor(seconds / 60).toString().padStart(2, "0");
@@ -273,288 +225,147 @@ const ChatPage = () => {
   };
 
   // ──── Cleanup Call ────
-  const cleanupCall = () => {
-    console.log("🧹 Cleaning up call...");
-    
-    // Close peer connection
-    if (peerConnectionRef.current) {
-      peerConnectionRef.current.close();
-      peerConnectionRef.current = null;
-    }
-    
-    // Stop all media tracks
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((track) => {
-        track.stop();
-        console.log(`Stopped ${track.kind} track`);
-      });
-      localStreamRef.current = null;
-    }
-    
-    // Clear video elements
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = null;
-    }
-    if (remoteVideoRef.current) {
-      remoteVideoRef.current.srcObject = null;
-    }
-    
-    // Clear timer
+  const cleanupCall = useCallback(async () => {
     if (callTimerRef.current) {
       clearInterval(callTimerRef.current);
       callTimerRef.current = null;
     }
 
-    // Reset state
+    await leaveAgora();
+
     setCallStatus("idle");
     setIncomingCall(null);
-    setIsMuted(false);
-    setIsVideoOff(false);
     setCallDuration(0);
-    setRemoteStream(null);
     callerIdRef.current = null;
-    
-    console.log("✓ Call cleanup complete");
-  };
+    activeChannelRef.current = null;
+  }, [leaveAgora]);
 
-  // ──── Create Peer Connection ────
-  const createPeerConnection = (remoteUserId) => {
-    console.log("🔗 Creating peer connection for:", remoteUserId);
-    
-    const pc = new RTCPeerConnection(ICE_SERVERS);
+  // ──── Video Call Socket Listeners (Agora Signaling) ────
+  useEffect(() => {
+    if (!socket) return;
 
-    // Connection state monitoring
-    pc.onconnectionstatechange = () => {
-      console.log("Connection state:", pc.connectionState);
-      if (pc.connectionState === "connected") {
-        console.log("✅ Peer connection established");
-      } else if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-        console.log("❌ Peer connection failed/disconnected");
-        cleanupCall();
-      }
-    };
-
-    // ICE connection state
-    pc.oniceconnectionstatechange = () => {
-      console.log("ICE connection state:", pc.iceConnectionState);
-      if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected") {
-        console.log("❌ ICE connection failed/disconnected");
-        cleanupCall();
-      }
-    };
-
-    // Send ICE candidates to the other peer via socket
-    pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        console.log("🧊 Sending ICE candidate");
-        socket.emit("iceCandidate", {
-          to: remoteUserId,
-          candidate: event.candidate,
-        });
+    const handleIncomingCall = ({ channelName, chatId, from, callerName, callerImg }) => {
+      if (callStatus === "idle" && channelName) {
+        setIncomingCall({ channelName, chatId, from, callerName, callerImg });
+        setCallStatus("receiving");
+        setCallError(null);
       } else {
-        console.log("✓ All ICE candidates sent");
+        socket.emit("endCall", { to: from, channelName });
       }
     };
 
-    // When we receive the remote stream
-    pc.ontrack = (event) => {
-      console.log("📹 Received remote track:", event.track.kind);
-      if (event.streams && event.streams[0]) {
-        setRemoteStream(event.streams[0]);
-        console.log("✓ Remote stream set");
-      }
+    const handleCallAccepted = () => {
+      setCallStatus("active");
+      startCallTimer();
     };
 
-    return pc;
+    const handleCallEnded = () => {
+      cleanupCall();
+    };
+
+    const handleCallFailed = ({ reason }) => {
+      setCallError(reason || "Call could not be connected.");
+      cleanupCall();
+    };
+
+    socket.on("callUser", handleIncomingCall);
+    socket.on("callAccepted", handleCallAccepted);
+    socket.on("callEnded", handleCallEnded);
+    socket.on("callFailed", handleCallFailed);
+
+    return () => {
+      socket.off("callUser", handleIncomingCall);
+      socket.off("callAccepted", handleCallAccepted);
+      socket.off("callEnded", handleCallEnded);
+      socket.off("callFailed", handleCallFailed);
+    };
+  }, [socket, callStatus, cleanupCall, startCallTimer]);
+
+  // Play local video once the call modal mounts or track becomes ready
+  useEffect(() => {
+    if ((callStatus === "calling" || callStatus === "active") && isJoined) {
+      playLocalVideo("local-video-container");
+    }
+  }, [callStatus, isJoined, playLocalVideo]);
+
+  // Fetch short-lived Agora RTC token from backend
+  const fetchAgoraToken = async (channelName, chatId) => {
+    const authToken = await getToken();
+    const res = await axios.post(
+      `${API}/api/agora/token`,
+      { channelName, uid: userId, chatId },
+      { headers: { Authorization: `Bearer ${authToken}` } }
+    );
+    return res.data;
   };
 
   // ──── Start a Call (Caller) ────
   const startCall = async () => {
-    if (!activeChat?.otherUser?.clerkId || !socket) {
-      console.log("❌ Cannot start call: missing chat or socket");
-      return;
-    }
+    if (!activeChat?.otherUser?.clerkId || !socket) return;
 
     const remoteUserId = activeChat.otherUser.clerkId;
+    const channelName = `chat_${activeChat._id}_${Date.now()}`;
     callerIdRef.current = remoteUserId;
-
-    console.log("📞 Starting call to:", remoteUserId);
+    activeChannelRef.current = channelName;
+    setCallError(null);
+    clearAgoraError();
+    setCallStatus("calling");
 
     try {
-      // Set status first to show UI
-      setCallStatus("calling");
+      const { token, appId, uid } = await fetchAgoraToken(channelName, activeChat._id);
+      const resolvedAppId = appId || import.meta.env.VITE_AGORA_APP_ID;
+      await initializeAgora(resolvedAppId, channelName, uid || userId, token);
 
-      // Get user media with specific constraints
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          facingMode: "user"
-        },
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        }
-      });
-      
-      console.log("✓ Got local media stream");
-      localStreamRef.current = stream;
-
-      // Create peer connection
-      const pc = createPeerConnection(remoteUserId);
-      peerConnectionRef.current = pc;
-
-      // Add local tracks to the connection
-      stream.getTracks().forEach((track) => {
-        pc.addTrack(track, stream);
-        console.log(`Added ${track.kind} track to peer connection`);
-      });
-
-      // Create offer
-      const offer = await pc.createOffer({
-        offerToReceiveVideo: true,
-        offerToReceiveAudio: true
-      });
-      await pc.setLocalDescription(offer);
-      console.log("✓ Created and set local description (offer)");
-
-      // Send the offer to the other user
       socket.emit("callUser", {
         userToCall: remoteUserId,
-        signalData: offer,
+        channelName,
+        chatId: activeChat._id,
         from: userId,
-        callerName: "You",
-        callerImg: null,
+        callerName: user?.username || user?.fullName || "Someone",
+        callerImg: user?.imageUrl || null,
       });
-      console.log("✓ Sent call offer via socket");
-      
     } catch (err) {
-      console.error("❌ Error starting call:", err);
-      
-      let errorMessage = "Failed to start call. ";
-      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-        errorMessage += "Camera/microphone access was denied. Please allow permissions and try again.";
-      } else if (err.name === "NotFoundError") {
-        errorMessage += "No camera or microphone found. Please check your devices.";
-      } else {
-        errorMessage += err.message || "Unknown error occurred.";
-      }
-      
-      alert(errorMessage);
-      cleanupCall();
+      const msg = err?.response?.data?.message || err?.message || "Failed to start video call.";
+      setCallError(msg);
+      await cleanupCall();
     }
   };
 
   // ──── Accept Incoming Call ────
   const acceptCall = async () => {
-    if (!incomingCall || !socket) {
-      console.log("❌ Cannot accept call: missing incoming call or socket");
-      return;
-    }
+    if (!incomingCall?.channelName || !socket) return;
 
-    const { signal, from } = incomingCall;
+    const { channelName, chatId, from } = incomingCall;
     callerIdRef.current = from;
-
-    console.log("✅ Accepting call from:", from);
+    activeChannelRef.current = channelName;
+    setCallError(null);
+    clearAgoraError();
 
     try {
-      // Get user media
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          facingMode: "user"
-        },
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        }
-      });
-      
-      console.log("✓ Got local media stream");
-      localStreamRef.current = stream;
+      const { token, appId, uid } = await fetchAgoraToken(channelName, chatId);
+      const resolvedAppId = appId || import.meta.env.VITE_AGORA_APP_ID;
+      await initializeAgora(resolvedAppId, channelName, uid || userId, token);
 
-      // Create peer connection
-      const pc = createPeerConnection(from);
-      peerConnectionRef.current = pc;
-
-      // Add local tracks
-      stream.getTracks().forEach((track) => {
-        pc.addTrack(track, stream);
-        console.log(`Added ${track.kind} track to peer connection`);
-      });
-
-      // Set remote description from the offer
-      await pc.setRemoteDescription(new RTCSessionDescription(signal));
-      console.log("✓ Set remote description (offer)");
-
-      // Create answer
-      const answer = await pc.createAnswer({
-        offerToReceiveVideo: true,
-        offerToReceiveAudio: true
-      });
-      await pc.setLocalDescription(answer);
-      console.log("✓ Created and set local description (answer)");
-
-      // Send answer back to caller
-      socket.emit("answerCall", { to: from, signal: answer });
-      console.log("✓ Sent answer via socket");
-
-      // Update state
+      socket.emit("answerCall", { to: from, channelName });
       setCallStatus("active");
       setIncomingCall(null);
       startCallTimer();
-      
-      console.log("✅ Call accepted successfully");
-      
     } catch (err) {
-      console.error("❌ Error accepting call:", err);
-      
-      let errorMessage = "Failed to accept call. ";
-      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-        errorMessage += "Camera/microphone access was denied. Please allow permissions and try again.";
-      } else if (err.name === "NotFoundError") {
-        errorMessage += "No camera or microphone found. Please check your devices.";
-      } else {
-        errorMessage += err.message || "Unknown error occurred.";
-      }
-      
-      alert(errorMessage);
-      cleanupCall();
+      const msg = err?.response?.data?.message || err?.message || "Failed to join video call.";
+      setCallError(msg);
+      socket.emit("endCall", { to: from, channelName });
+      await cleanupCall();
     }
   };
 
   // ──── Reject / End Call ────
-  const endCall = () => {
-    console.log("📴 Ending call...");
+  const endCall = async () => {
     const remoteId = callerIdRef.current || incomingCall?.from;
+    const channelName = activeChannelRef.current || incomingCall?.channelName;
     if (socket && remoteId) {
-      socket.emit("endCall", { to: remoteId });
-      console.log("✓ Sent end call signal to:", remoteId);
+      socket.emit("endCall", { to: remoteId, channelName });
     }
-    cleanupCall();
-  };
-
-  // ──── Toggle Mute ────
-  const toggleMute = () => {
-    if (localStreamRef.current) {
-      localStreamRef.current.getAudioTracks().forEach((track) => {
-        track.enabled = !track.enabled;
-      });
-      setIsMuted((prev) => !prev);
-    }
-  };
-
-  // ──── Toggle Video ────
-  const toggleVideo = () => {
-    if (localStreamRef.current) {
-      localStreamRef.current.getVideoTracks().forEach((track) => {
-        track.enabled = !track.enabled;
-      });
-      setIsVideoOff((prev) => !prev);
-    }
+    await cleanupCall();
   };
 
   // ──── Scroll to bottom ────
@@ -763,21 +574,45 @@ const ChatPage = () => {
       )}
 
       {/* ═══════════════════════════════════════════════ */}
-      {/* ACTIVE CALL — FLOATING WINDOW */}
+      {/* CALL ERROR BANNER */}
+      {/* ═══════════════════════════════════════════════ */}
+      {(callError || agoraError) && callStatus === "idle" && (
+        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 bg-red-50 border border-red-200 text-red-800 px-4 py-3 rounded-xl shadow-lg max-w-md w-[90%]">
+          <AlertCircle className="w-5 h-5 text-red-500 flex-shrink-0" />
+          <p className="text-xs font-medium flex-1">{callError || agoraError}</p>
+          <button
+            onClick={() => { setCallError(null); clearAgoraError(); }}
+            className="text-red-400 hover:text-red-600"
+            title="Dismiss"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════ */}
+      {/* ACTIVE CALL — FLOATING WINDOW (AGORA) */}
       {/* ═══════════════════════════════════════════════ */}
       {(callStatus === "calling" || callStatus === "active") && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
-          <div className="w-[90%] max-w-[500px] rounded-2xl overflow-hidden shadow-2xl border border-white/10 flex flex-col bg-gray-900">
-            {/* Remote video area */}
+          <div className="w-[90%] max-w-[540px] rounded-2xl overflow-hidden shadow-2xl border border-white/10 flex flex-col bg-gray-900">
+            {/* Remote video area (supports 1-on-1 or small group grid) */}
             <div className="relative w-full aspect-[4/3] bg-black">
-              <video
-                ref={remoteVideoRef}
-                autoPlay
-                playsInline
-                className="w-full h-full object-cover"
-                style={{ transform: 'scaleX(1)' }}
-              />
-              {callStatus === "calling" && (
+              {remoteUsers.length > 0 ? (
+                <div
+                  className={`w-full h-full grid gap-1 ${
+                    remoteUsers.length === 1
+                      ? "grid-cols-1"
+                      : remoteUsers.length <= 4
+                      ? "grid-cols-2"
+                      : "grid-cols-3"
+                  }`}
+                >
+                  {remoteUsers.map((remoteUser) => (
+                    <RemoteVideoTile key={remoteUser.uid} remoteUser={remoteUser} />
+                  ))}
+                </div>
+              ) : (
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-white gap-3 bg-gray-900">
                   <div className="w-16 h-16 rounded-full bg-white/10 backdrop-blur flex items-center justify-center">
                     {activeChat?.otherUser?.img ? (
@@ -793,7 +628,9 @@ const ChatPage = () => {
                     )}
                   </div>
                   <p className="text-base font-semibold">
-                    Calling {activeChat?.otherUser?.username || "..."}
+                    {callStatus === "calling"
+                      ? `Calling ${activeChat?.otherUser?.username || "..."}`
+                      : "Waiting for participant..."}
                   </p>
                   <div className="flex gap-1.5">
                     <span className="w-2 h-2 bg-white rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
@@ -803,22 +640,25 @@ const ChatPage = () => {
                 </div>
               )}
 
-              {/* Call duration badge */}
-              {callStatus === "active" && (
-                <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-black/60 backdrop-blur-sm text-white text-xs font-mono px-3 py-1 rounded-full">
-                  {formatDuration(callDuration)}
+              {/* Call duration & network quality badges */}
+              <div className="absolute top-3 left-3 right-3 flex items-center justify-between pointer-events-none">
+                <div className="flex items-center gap-1.5 bg-black/60 backdrop-blur-sm text-white text-xs px-2.5 py-1 rounded-full">
+                  <span className={`w-2 h-2 rounded-full ${getNetworkBadge(networkQuality).dot}`} />
+                  <Wifi className="w-3 h-3" />
+                  <span>{getNetworkBadge(networkQuality).label}</span>
                 </div>
-              )}
+                {callStatus === "active" && (
+                  <div className="bg-black/60 backdrop-blur-sm text-white text-xs font-mono px-3 py-1 rounded-full">
+                    {formatDuration(callDuration)}
+                  </div>
+                )}
+              </div>
 
               {/* Local video PiP */}
               <div className="absolute bottom-3 right-3 w-24 h-32 rounded-xl overflow-hidden shadow-lg border border-white/20 bg-gray-800">
-                <video
-                  ref={localVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className="w-full h-full object-cover"
-                  style={{ transform: 'scaleX(-1)' }}
+                <div
+                  id="local-video-container"
+                  className="w-full h-full"
                 />
                 {isVideoOff && (
                   <div className="absolute inset-0 bg-gray-800 flex items-center justify-center">
