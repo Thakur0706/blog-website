@@ -13,6 +13,7 @@ import ChatSidebar from "../ components/chat/ChatSidebar";
 import MessageBubble from "../ components/chat/MessageBubble";
 import VideoCallModal from "../ components/chat/VideoCallModal";
 import { Send, ChevronLeft, MessageCircle, Video, Loader2 } from "lucide-react";
+import { toast } from "react-toastify";
 
 const API = import.meta.env.VITE_API_URL;
 const MESSAGES_PAGE_SIZE = 30;
@@ -159,6 +160,13 @@ const ChatPage = () => {
     return flat;
   }, [messagePages]);
 
+  // Ensure presence is synced whenever ChatPage mounts or socket reconnects
+  useEffect(() => {
+    if (!socket || !userId) return;
+    socket.emit("joinRoom", userId);
+    socket.emit("getOnlineUsers");
+  }, [socket, userId]);
+
   // ──── React Query Mutation: Create or Get Chat ────
   const createChatMutation = useMutation({
     mutationFn: async (targetUser) => {
@@ -170,8 +178,8 @@ const ChatPage = () => {
       );
       return {
         ...res.data,
-        otherUser: targetUser,
-        unreadCount: 0,
+        otherUser: res.data?.otherUser || targetUser,
+        unreadCount: res.data?.unreadCount || 0,
       };
     },
     onSuccess: (newChat) => {
@@ -179,9 +187,25 @@ const ChatPage = () => {
         const exists = old.some((c) => c._id === newChat._id);
         return exists ? old : [newChat, ...old];
       });
+      queryClient.invalidateQueries({ queryKey: ["chats"] });
       setSearchQuery("");
       setDebouncedSearch("");
-      handleSelectChat(newChat);
+
+      if (activeChat && activeChat._id !== newChat._id && socket) {
+        socket.emit("leaveChat", activeChat._id);
+      }
+      setTypingUser(null);
+      setActiveChat(newChat);
+      setMobileShowChat(true);
+      if (socket) {
+        socket.emit("joinChat", newChat._id);
+        socket.emit("markRead", { chatId: newChat._id, userId });
+      }
+    },
+    onError: (err) => {
+      const message =
+        err?.response?.data?.message || err?.message || "Failed to start conversation.";
+      toast.error(message);
     },
   });
 

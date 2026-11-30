@@ -41,13 +41,20 @@ export const SocketProvider = ({ children }) => {
     const newSocket = io(API, {
       auth: { userId },
       transports: ["websocket"],
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
     });
 
     setSocket(newSocket);
 
-    newSocket.on("connect", () => {
+    const syncPresence = () => {
       newSocket.emit("joinRoom", userId);
-    });
+      newSocket.emit("getOnlineUsers");
+    };
+
+    newSocket.on("connect", syncPresence);
+    newSocket.io.on("reconnect", syncPresence);
 
     newSocket.on("onlineUsers", (users) => {
       setOnlineUsers(users);
@@ -62,6 +69,8 @@ export const SocketProvider = ({ children }) => {
     });
 
     return () => {
+      newSocket.off("connect", syncPresence);
+      newSocket.io.off("reconnect", syncPresence);
       newSocket.disconnect();
       setSocket(null);
     };

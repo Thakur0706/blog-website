@@ -86,7 +86,7 @@ const getOrCreateChat = async (req, res, next) => {
     });
 
     if (!chat) {
-      // Create new chat with sorted participants
+      // Create new chat with sorted participants (Clerk IDs)
       chat = new chatModel({
         participants: sortedParticipants,
         unreadCount: { [userId]: 0, [targetUserId]: 0 },
@@ -97,7 +97,47 @@ const getOrCreateChat = async (req, res, next) => {
       console.log(`✓ Found existing chat: ${chat._id}`);
     }
 
-    res.status(200).json(chat);
+    // Populate/enrich otherUser profile so the client can open the chat immediately
+    let otherUser = null;
+    try {
+      const dbUser = await userModel.findOne({ clerkId: targetUserId });
+      if (dbUser) {
+        otherUser = {
+          clerkId: dbUser.clerkId,
+          username: dbUser.username,
+          img: dbUser.img || null,
+        };
+      } else {
+        const clerkUser = await clerkClient.users.getUser(targetUserId);
+        if (clerkUser) {
+          const username =
+            clerkUser.username ||
+            (clerkUser.firstName
+              ? `${clerkUser.firstName} ${clerkUser.lastName || ""}`.trim()
+              : null) ||
+            clerkUser.emailAddresses?.[0]?.emailAddress ||
+            "Unknown";
+          otherUser = {
+            clerkId: clerkUser.id,
+            username,
+            img: clerkUser.imageUrl || null,
+          };
+        }
+      }
+    } catch (e) {
+      console.error("Error enriching targetUser in getOrCreateChat:", e);
+    }
+
+    const populatedChat = {
+      _id: chat._id,
+      participants: chat.participants,
+      otherUser,
+      lastMessage: chat.lastMessage || null,
+      unreadCount: chat.unreadCount?.get(userId) || 0,
+      updatedAt: chat.updatedAt,
+    };
+
+    res.status(200).json(populatedChat);
   } catch (error) {
     // Handle duplicate key error
     if (error.code === 11000) {

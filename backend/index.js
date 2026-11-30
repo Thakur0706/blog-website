@@ -27,22 +27,62 @@ const io = new Server(server, {
   },
 });
 
-// Map clerkId -> socketId for online tracking
+// Map clerkId -> Set<socketId> for resilient online presence tracking
+// (handles React StrictMode double-mounts, multiple tabs, and brief reconnects)
 const onlineUsers = new Map();
+const disconnectTimers = new Map();
+
+const addOnlineSocket = (clerkId, socketId) => {
+  if (!clerkId) return;
+  if (disconnectTimers.has(clerkId)) {
+    clearTimeout(disconnectTimers.get(clerkId));
+    disconnectTimers.delete(clerkId);
+  }
+  if (!onlineUsers.has(clerkId)) {
+    onlineUsers.set(clerkId, new Set());
+  }
+  onlineUsers.get(clerkId).add(socketId);
+  io.emit("onlineUsers", Array.from(onlineUsers.keys()));
+};
+
+const removeOnlineSocket = (clerkId, socketId) => {
+  if (!clerkId || !onlineUsers.has(clerkId)) return;
+  const sockets = onlineUsers.get(clerkId);
+  sockets.delete(socketId);
+
+  if (sockets.size === 0) {
+    // Grace period prevents StrictMode remounts or brief reconnects from flashing offline
+    const timer = setTimeout(() => {
+      const currentSockets = onlineUsers.get(clerkId);
+      if (!currentSockets || currentSockets.size === 0) {
+        onlineUsers.delete(clerkId);
+        io.emit("onlineUsers", Array.from(onlineUsers.keys()));
+        console.log(`✗ User ${clerkId} disconnected`);
+      }
+      disconnectTimers.delete(clerkId);
+    }, 1500);
+    disconnectTimers.set(clerkId, timer);
+  }
+};
 
 io.on("connection", (socket) => {
   const userId = socket.handshake.auth.userId;
   if (userId) {
-    onlineUsers.set(userId, socket.id);
-    // User joins their personal room using clerkId for direct messaging
     socket.join(userId);
-    io.emit("onlineUsers", Array.from(onlineUsers.keys()));
+    addOnlineSocket(userId, socket.id);
     console.log(`✓ User ${userId} connected with socket ${socket.id}`);
   }
 
-  // User joins their personal room (for receiving messages)
+  // User joins their personal room (for receiving messages & presence sync)
   socket.on("joinRoom", (clerkId) => {
+    if (!clerkId) return;
     socket.join(clerkId);
+    addOnlineSocket(clerkId, socket.id);
+  });
+
+  // Allow clients to request the latest onlineUsers list on reconnect or page open
+  socket.on("getOnlineUsers", () => {
+    socket.emit("onlineUsers", Array.from(onlineUsers.keys()));
   });
 
   // User joins a specific chat room
@@ -149,10 +189,10 @@ io.on("connection", (socket) => {
   // Initiate a call invitation with Agora channelName
   socket.on("callUser", ({ userToCall, channelName, chatId, from, callerName, callerImg }) => {
     console.log(`📞 Agora call invitation from ${from} to ${userToCall} (channel: ${channelName})`);
-    const targetSocketId = onlineUsers.get(userToCall);
+    const targetSockets = onlineUsers.get(userToCall);
 
-    if (targetSocketId) {
-      io.to(targetSocketId).emit("callUser", {
+    if (targetSockets && targetSockets.size > 0) {
+      io.to(userToCall).emit("callUser", {
         isCallInvitation: true,
         channelName,
         chatId,
@@ -170,28 +210,22 @@ io.on("connection", (socket) => {
   // Answer a call invitation
   socket.on("answerCall", ({ to, channelName }) => {
     console.log(`✓ Call accepted for channel ${channelName}, notifying ${to}`);
-    const targetSocketId = onlineUsers.get(to);
-
-    if (targetSocketId) {
-      io.to(targetSocketId).emit("callAccepted", { channelName, from: userId });
+    if (to) {
+      io.to(to).emit("callAccepted", { channelName, from: userId });
     }
   });
 
   // End / reject call
   socket.on("endCall", ({ to, channelName }) => {
     console.log(`📴 Call ended for channel ${channelName || "unknown"}, notifying ${to}`);
-    const targetSocketId = onlineUsers.get(to);
-
-    if (targetSocketId) {
-      io.to(targetSocketId).emit("callEnded", { channelName, from: userId });
+    if (to) {
+      io.to(to).emit("callEnded", { channelName, from: userId });
     }
   });
 
   socket.on("disconnect", () => {
     if (userId) {
-      onlineUsers.delete(userId);
-      io.emit("onlineUsers", Array.from(onlineUsers.keys()));
-      console.log(`✗ User ${userId} disconnected`);
+      removeOnlineSocket(userId, socket.id);
     }
   });
 });
