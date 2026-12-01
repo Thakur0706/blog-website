@@ -79,16 +79,21 @@ const getOrCreateChat = async (req, res, next) => {
 
     // Sort participants to ensure consistent ordering
     const sortedParticipants = [userId, targetUserId].sort();
+    const participantsKey = sortedParticipants.join("_");
 
-    // Check if chat already exists with sorted participants
+    // Check if chat already exists
     let chat = await chatModel.findOne({
-      participants: { $all: sortedParticipants, $size: 2 },
+      $or: [
+        { participantsKey },
+        { participants: { $all: sortedParticipants, $size: 2 } },
+      ],
     });
 
     if (!chat) {
       // Create new chat with sorted participants (Clerk IDs)
       chat = new chatModel({
         participants: sortedParticipants,
+        participantsKey,
         unreadCount: { [userId]: 0, [targetUserId]: 0 },
       });
       await chat.save();

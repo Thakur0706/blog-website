@@ -29,13 +29,12 @@ const chatSchema = new mongoose.Schema(
 // Non-unique index for fast participant lookups
 chatSchema.index({ participants: 1 });
 
-// Pre-save hook to sort participants and build deterministic participantsKey
-chatSchema.pre("save", function (next) {
+// Pre-save hook to sort participants and build deterministic participantsKey (Mongoose 9 compatible: no next callback)
+chatSchema.pre("save", function () {
   if (this.participants && this.participants.length > 0) {
     this.participants.sort();
     this.participantsKey = this.participants.join("_");
   }
-  next();
 });
 
 const chatModel = mongoose.model("Chat", chatSchema);

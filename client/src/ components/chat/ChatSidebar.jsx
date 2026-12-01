@@ -75,7 +75,10 @@ const ChatSidebar = ({
               <button
                 key={u.clerkId}
                 type="button"
-                onClick={() => onStartNewChat(u)}
+                onClick={() => {
+                  console.log("[ChatSidebar] Search user clicked:", u);
+                  onStartNewChat(u);
+                }}
                 className="w-full flex items-center gap-3 px-4 py-2.5 hover:bg-gray-50 transition-colors"
               >
                 <div className="relative flex-shrink-0">

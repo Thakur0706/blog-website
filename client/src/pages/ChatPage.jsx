@@ -190,6 +190,7 @@ const ChatPage = () => {
       };
     },
     onSuccess: (newChat) => {
+      console.log("[ChatPage] POST /chats success, opening chat:", newChat);
       queryClient.setQueryData(["chats"], (old = []) => {
         const exists = old.some((c) => c._id === newChat._id);
         return exists ? old : [newChat, ...old];
