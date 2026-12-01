@@ -62,11 +62,11 @@ const ChatPage = () => {
   const callerIdRef = useRef(null);
   const activeChannelRef = useRef(null);
 
-  // ──── Debounce User Search ────
+  // ──── Debounce User Search (500ms) ────
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(searchQuery.trim());
-    }, 300);
+    }, 500);
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
@@ -98,13 +98,20 @@ const ChatPage = () => {
   const { data: searchResults = [], isFetching: isSearching } = useQuery({
     queryKey: ["chatUserSearch", debouncedSearch],
     enabled: Boolean(userId && debouncedSearch),
+    retry: false,
     queryFn: async () => {
-      const token = await getToken();
-      const res = await axios.get(`${API}/chats/search`, {
-        params: { query: debouncedSearch },
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      return res.data || [];
+      try {
+        const token = await getToken();
+        const res = await axios.get(`${API}/chats/search`, {
+          params: { query: debouncedSearch },
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        return res.data || [];
+      } catch (err) {
+        console.error("Failed to search users:", err);
+        toast.error("Failed to search users");
+        return [];
+      }
     },
   });
 

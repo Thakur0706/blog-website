@@ -1,4 +1,4 @@
-import { Search, X, MessageCircle } from "lucide-react";
+import { Search, X, MessageCircle, Loader2 } from "lucide-react";
 import { format } from "timeago.js";
 
 const ChatSidebar = ({
@@ -64,13 +64,9 @@ const ChatSidebar = ({
             People
           </p>
           {isSearching ? (
-            <div className="px-4 py-3 space-y-2">
-              {[1, 2].map((n) => (
-                <div key={n} className="flex items-center gap-3 animate-pulse">
-                  <div className="w-10 h-10 rounded-full bg-gray-200" />
-                  <div className="h-3.5 w-28 bg-gray-200 rounded" />
-                </div>
-              ))}
+            <div className="flex items-center justify-center gap-2 px-4 py-4 text-xs text-gray-500">
+              <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+              <span>Searching users...</span>
             </div>
           ) : searchResults.length === 0 ? (
             <p className="text-xs text-gray-400 px-4 py-3">No users found</p>

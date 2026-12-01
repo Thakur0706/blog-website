@@ -204,6 +204,9 @@ const getMessages = async (req, res, next) => {
   }
 };
 
+// Escape special regex characters to prevent MongoDB $regex errors
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 // Search users by username
 // Falls back to Clerk API so ALL users are searchable even if webhook sync failed
 const searchUsers = async (req, res, next) => {
@@ -211,13 +214,15 @@ const searchUsers = async (req, res, next) => {
     const { userId } = req.auth();
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
-    const { query } = req.query;
-    if (!query) return res.status(200).json([]);
+    const rawQuery = typeof req.query.query === "string" ? req.query.query.trim() : "";
+    if (!rawQuery) return res.status(200).json([]);
+
+    const safePattern = escapeRegex(rawQuery);
 
     // 1. Search our MongoDB first
     const dbUsers = await userModel
       .find({
-        username: { $regex: query, $options: "i" },
+        username: { $regex: safePattern, $options: "i" },
         clerkId: { $ne: userId },
       })
       .limit(10)
@@ -227,11 +232,10 @@ const searchUsers = async (req, res, next) => {
     let clerkResults = [];
     try {
       const clerkResponse = await clerkClient.users.getUserList({
-        query,
+        query: rawQuery,
         limit: 20,
       });
 
-      // Filter out the current user and users already found in DB
       const dbClerkIds = new Set(dbUsers.map((u) => u.clerkId));
       const clerkFiltered = (clerkResponse.data || []).filter(
         (cu) => cu.id !== userId && !dbClerkIds.has(cu.id)
@@ -244,20 +248,21 @@ const searchUsers = async (req, res, next) => {
           (cu.firstName
             ? `${cu.firstName} ${cu.lastName || ""}`.trim()
             : null) ||
-          (cu.emailAddresses && cu.emailAddresses[0]?.emailAddress) ||
+          cu.emailAddresses?.[0]?.emailAddress ||
           "user_" + cu.id.slice(-6);
+        const email =
+          cu.emailAddresses?.[0]?.emailAddress || `${cu.id}@placeholder.local`;
+        const img = cu.imageUrl || null;
 
         try {
-          // Upsert — insert if missing, skip if exists
           const synced = await userModel.findOneAndUpdate(
             { clerkId: cu.id },
             {
               $setOnInsert: {
                 clerkId: cu.id,
                 username,
-                email:
-                  cu.emailAddresses?.[0]?.emailAddress || "",
-                img: cu.imageUrl || null,
+                email,
+                img,
               },
             },
             { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -268,15 +273,42 @@ const searchUsers = async (req, res, next) => {
             img: synced.img,
           });
         } catch (syncErr) {
-          // Duplicate key race — user was just inserted by another request; fetch it
-          const existing = await userModel
+          // Handle race condition or username/email unique constraint collision
+          let existing = await userModel
             .findOne({ clerkId: cu.id })
             .select("clerkId username img");
-          if (existing) clerkResults.push(existing);
+
+          if (!existing && syncErr.code === 11000) {
+            try {
+              existing = await userModel.findOneAndUpdate(
+                { clerkId: cu.id },
+                {
+                  $setOnInsert: {
+                    clerkId: cu.id,
+                    username: `${username}_${cu.id.slice(-6)}`,
+                    email: `${cu.id}@placeholder.local`,
+                    img,
+                  },
+                },
+                { upsert: true, new: true, setDefaultsOnInsert: true }
+              );
+            } catch {
+              // Still return Clerk profile so the user remains searchable
+              existing = { clerkId: cu.id, username, img };
+            }
+          }
+
+          if (existing) {
+            clerkResults.push({
+              clerkId: existing.clerkId,
+              username: existing.username,
+              img: existing.img,
+            });
+          }
         }
       }
     } catch (clerkErr) {
-      // Clerk API unavailable — fall back to DB results only
+      // Clerk API unavailable or rate-limited — fall back to DB results only
       console.error("Clerk user search fallback error:", clerkErr.message);
     }
 
